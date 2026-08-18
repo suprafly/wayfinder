@@ -1,9 +1,20 @@
 import { createHash } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { access } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
 export class ControlPlaneError extends Error {}
+
+export async function discoverSextantConfig(cwd) {
+	for (const relativePath of ["architecture.yml", ".sextant.yml", "config/architecture.yml"]) {
+		try {
+			await access(resolve(cwd, relativePath));
+			return resolve(cwd, relativePath);
+		} catch { /* Try the next supported repository convention. */ }
+	}
+	return undefined;
+}
 
 const output = (r) => [r.stdout, r.stderr].filter(Boolean).join("\n").trim();
 const json = (r, label) => {
@@ -36,17 +47,18 @@ export async function runImplementation(intent, cwd, runner, transitioner, onEvi
 	await writeFile(seed, intent, "utf8");
 	const slug = `implement-${createHash("sha256").update(intent).digest("hex").slice(0, 16)}`;
 	try {
+		const sextantConfig = await discoverSextantConfig(cwd);
 		const brfxArgs = ["work", "new", slug, "--seed", seed, "--root", cwd, "--format", "json"];
 		const brfxResult = await runner.run("brfx", brfxArgs, cwd);
 		const item = workItem(json(brfxResult, "BRFX Work Item creation"), cwd);
 		evidence.brfx = { command: ["brfx", ...brfxArgs], result: brfxResult, workItemId: item.id, seedPath: item.seedPath };
 		onEvidence({ ...evidence });
-		const orientationArgs = ["explain", "--root", cwd, "--format", "json"];
+		const orientationArgs = ["explain", "--root", cwd, ...(sextantConfig ? ["--config", sextantConfig] : []), "--format", "json"];
 		const orientationResult = await runner.run("sextant", orientationArgs, cwd);
 		json(orientationResult, "Sextant architectural orientation");
 		evidence.orientation = { command: ["sextant", ...orientationArgs], result: orientationResult };
 		onEvidence({ ...evidence });
-		const assemblyArgs = ["prompt", "assemble", "implement", "--seed", item.seedPath, "--root", cwd];
+		const assemblyArgs = ["prompt", "assemble", "implement", "--seed", item.seedPath, "--root", cwd, ...(sextantConfig ? ["--config", sextantConfig] : [])];
 		const assemblyResult = await runner.run("sextant", assemblyArgs, cwd);
 		if (assemblyResult.code !== 0) throw new ControlPlaneError(`Sextant prompt assembly failed (exit ${assemblyResult.code}): ${output(assemblyResult)}`);
 		if (!assemblyResult.stdout) throw new ControlPlaneError("Sextant prompt assembly returned an empty prompt");

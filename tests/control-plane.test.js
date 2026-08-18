@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
-import { isMutatingBash, runImplementation } from "../src/control-plane.js";
+import { discoverSextantConfig, isMutatingBash, runImplementation } from "../src/control-plane.js";
 
 const result = (stdout, code = 0, stderr = "") => ({ stdout, stderr, code });
 const brfxOutput = (id = "WRK-01TEST--bounded") => JSON.stringify({ applied_changes: [{ path: `docs/work/${id}/seed.md`, operation: "create_file" }] });
@@ -40,6 +40,14 @@ test("follows BRFX existing-slug behavior by accepting each new canonical ID", a
 test("uses Sextant orientation and assembly discovery", async () => {
 	const h = harness(); await runImplementation("task", "/repo", h.runner, h.transitioner, () => {});
 	assert.deepEqual(h.calls[1][1], ["explain", "--root", "/repo", "--format", "json"]); assert.equal(h.calls[2][1].includes("--config"), false);
+});
+test("passes a supported nonstandard config location to both Sextant commands", async () => {
+	const h = harness();
+	const tigerRadio = "/home/x24/projects/tiger_radio";
+	await runImplementation("task", tigerRadio, h.runner, h.transitioner, () => {});
+	assert.deepEqual(h.calls[1][1].slice(-4), ["--config", `${tigerRadio}/config/architecture.yml`, "--format", "json"]);
+	assert.deepEqual(h.calls[2][1].slice(-2), ["--config", `${tigerRadio}/config/architecture.yml`]);
+	assert.equal(await discoverSextantConfig(tigerRadio), `${tigerRadio}/config/architecture.yml`);
 });
 test("fails closed for BRFX and Sextant failures", async () => {
 	for (const overrides of [{ "brfx work": result("nope", 2, "broken") }, { "sextant explain": result("", 1, "orientation failed") }, { "sextant prompt": result("", 1, "assembly failed") }]) {
