@@ -1,0 +1,1 @@
+Fix Wayfinder's /amend Work Item resolution semantics so a completed workflow retains an associated durable Work Item for later amendment resolution without creating a new Work Item or manually constructing amendment artifacts. Preserve active-workflow retry behavior, session restoration, fail-closed mutation policy, and the current BRFX amendment capability boundary.

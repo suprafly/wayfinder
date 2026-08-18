@@ -28,7 +28,7 @@ The package manifest exposes `extensions/` through Pi's supported `pi` package m
 
 `/audit <intent>` is the composed read-only workflow: Work Item → orientation → `audit` assembly → governed Pi turn. Its mutation policy remains closed after transition.
 
-`/amend <intent>` is reserved for the BRFX amendment workflow. The installed BRFX CLI currently exposes `work new`, `work finding`, and `work run`, but no supported amendment operation, so this command fails clearly without creating or modifying amendment files.
+`/amend <intent>` resolves the Work Item associated with the active workflow or most recently completed workflow, then enters the BRFX amendment boundary. The installed BRFX CLI currently exposes `work new`, `work finding`, and `work run`, but no supported amendment operation, so this command reports that capability gap without creating or modifying amendment files. It does not create a Work Item.
 
 Examples:
 
@@ -46,7 +46,7 @@ Examples:
 
 It then discovers Sextant configuration using the supported repository conventions `architecture.yml`, `.sextant.yml`, and `config/architecture.yml`, in that order. It invokes `sextant explain --root <repo> [--config <discovered-config>] --format json`, followed by `sextant prompt assemble implement --seed <canonical-seed> --root <repo> [--config <discovered-config>]`. No project path is hard-coded. Both BRFX and Sextant run through Pi's public `pi.exec(command, args, { cwd, signal })` API. Pi returns stdout, stderr, exit code, and cancellation state, which are retained for evidence and failure reporting. Assembly stdout is passed to Pi using `pi.sendUserMessage(prompt, { deliverAs: "followUp", expandPromptTemplates: false })`, which always starts the next agent turn. The gate opens only after that call succeeds.
 
-After BRFX succeeds, the extension immediately persists the exact intent, fingerprint, Work Item ID, canonical directory, canonical seed path, workflow kind, prompt state, transition state, mutation policy, and `unresolved` status with `pi.appendEntry()`. A retry of the same unresolved workflow skips `brfx work new` and reuses the recorded Work Item. A successful workflow records `completed`, allowing a later new invocation to create a new Work Item. A conflicting workflow or intent while an unresolved workflow is active is rejected rather than creating a duplicate; start a new Pi session to explicitly abandon the old session's unresolved workflow.
+After BRFX succeeds, the extension immediately persists the exact intent, fingerprint, Work Item ID, canonical directory, canonical seed path, workflow kind, prompt state, transition state, mutation policy, and `unresolved` status with `pi.appendEntry()`. A retry of the same unresolved workflow skips `brfx work new` and reuses the recorded Work Item. A successful workflow records `completed` as the most recently completed Work Item association while clearing the active workflow, allowing a later new invocation to create a new Work Item without making the completed item unreachable. Session restoration recovers both concepts separately: an unresolved active workflow for retries and the latest completed association for `/amend`. A conflicting workflow or intent while an unresolved workflow is active is rejected rather than creating a duplicate; start a new Pi session to explicitly abandon the old session's unresolved workflow.
 
 Before the transition, Pi's `tool_call` hook blocks `write`, `edit`, and common mutating bash commands. Arbitrary shell programs cannot be proven read-only from a command string, so the boundary is conservative but necessarily heuristic for bash; this limitation is recorded in control-plane evidence and does not weaken the built-in write/edit block.
 
@@ -65,4 +65,4 @@ After installing this generic package, in a Tiger Radio checkout:
 
 Do not add Tiger Radio paths or semantics to this package.
 
-Remaining scope: supported BRFX amendment lifecycle, richer Work Item lookup, stronger arbitrary-shell enforcement, and a true prompt-replacement primitive if Pi adds one.
+Remaining scope: supported BRFX amendment lifecycle, explicit Work Item selection for ambiguous future histories, stronger arbitrary-shell enforcement, and a true prompt-replacement primitive if Pi adds one.

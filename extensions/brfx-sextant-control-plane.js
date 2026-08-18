@@ -5,25 +5,48 @@ import {
 	establishWork,
 	isMutatingBash,
 	orientWithSextant,
+	fingerprint,
+	resolveAmendWorkItem,
 	restoreWork,
 	transitionToGovernedTurn,
 } from "../src/control-plane.js";
 
 export default function (pi) {
 	let activeWorkflow;
+	let lastCompletedWorkItem;
 	let mutationPolicy = MUTATION_POLICIES.WORK;
 
 	const persistState = (state) => {
-		activeWorkflow = state;
-		pi.appendEntry("brfx-sextant-control-plane-state", state);
+		if (state.status === "completed") {
+			lastCompletedWorkItem = state;
+			activeWorkflow = undefined;
+		} else {
+			activeWorkflow = state;
+		}
+		pi.appendEntry("brfx-sextant-control-plane-state", {
+			...state,
+			activeWorkflow,
+			lastCompletedWorkItem,
+		});
 	};
 	const recordEvidence = (evidence) => pi.appendEntry("brfx-sextant-control-plane", evidence);
 	const runner = (ctx) => ({ run: (command, args, cwd) => pi.exec(command, args, { cwd, signal: ctx.signal }) });
 
 	pi.on("session_start", async (_event, ctx) => {
 		activeWorkflow = undefined;
+		lastCompletedWorkItem = undefined;
 		for (const entry of ctx.sessionManager.getEntries()) {
-			if (entry.type === "custom" && entry.customType === "brfx-sextant-control-plane-state") activeWorkflow = entry.data;
+			if (entry.type !== "custom" || entry.customType !== "brfx-sextant-control-plane-state") continue;
+			const data = entry.data;
+			if (Object.hasOwn(data, "activeWorkflow") || Object.hasOwn(data, "lastCompletedWorkItem")) {
+				activeWorkflow = data.activeWorkflow;
+				lastCompletedWorkItem = data.lastCompletedWorkItem;
+			} else if (data.status === "completed") {
+				lastCompletedWorkItem = data;
+				activeWorkflow = undefined;
+			} else {
+				activeWorkflow = data;
+			}
 		}
 		mutationPolicy = MUTATION_POLICIES.WORK;
 	});
@@ -57,8 +80,23 @@ export default function (pi) {
 		mutationPolicy = MUTATION_POLICIES.WORK;
 		try {
 			if (kind === "amend") {
-				if (!activeWorkflow?.workItemId || activeWorkflow.status === "completed") throw new ControlPlaneError("/amend requires an active existing BRFX Work Item; run /work <intent> first.");
-				throw new ControlPlaneError("BRFX amendment capability unavailable: the installed CLI exposes work new, work finding, and work run, but no supported amendment operation. No amendment file was created.");
+				let resolution;
+				try {
+					resolution = resolveAmendWorkItem(activeWorkflow, lastCompletedWorkItem);
+				} catch (error) {
+					recordEvidence({ commandKind: kind, intent, intentFingerprint: fingerprint(intent), resolution: "none", mutationPolicy: MUTATION_POLICIES.AMEND });
+					throw error;
+				}
+				recordEvidence({
+					commandKind: kind,
+					intent,
+					intentFingerprint: fingerprint(intent),
+					workItemId: resolution.workItem.workItemId,
+					seedPath: resolution.workItem.seedPath,
+					resolution: resolution.source,
+					mutationPolicy: MUTATION_POLICIES.AMEND,
+				});
+				throw new ControlPlaneError("The associated Work Item was resolved successfully, but the installed BRFX CLI does not expose a supported amendment operation. No amendment was recorded and mutation remains closed.");
 			}
 			if (kind === "work") {
 				const state = await establish(kind, intent, ctx);

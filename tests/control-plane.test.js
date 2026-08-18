@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
-import { discoverSextantConfig, isMutatingBash } from "../src/control-plane.js";
+import { discoverSextantConfig, isMutatingBash, resolveAmendWorkItem } from "../src/control-plane.js";
 
 const result = (stdout, code = 0, stderr = "") => ({ stdout, stderr, code });
 const brfxOutput = (id = "WRK-01TEST--bounded") => JSON.stringify({ applied_changes: [{ path: `docs/work/${id}/seed.md`, operation: "create_file" }] });
@@ -118,9 +118,45 @@ test("audit restoration preserves workflow kind", async () => {
 
 test("/amend fails clearly because the installed BRFX CLI has no amendment operation", async () => {
 	const empty = makePi(); await loadExtension(empty.pi, "amend-empty"); await empty.commands.amend.handler("change", empty.ctx());
-	assert.match(empty.notices[0], /requires an active existing BRFX Work Item/); assert.equal(empty.executions.length, 0);
+	assert.match(empty.notices[0], /no active or completed Work Item is available/); assert.equal(empty.executions.length, 0);
+	assert.equal(empty.entries.at(-2).data.resolution, "none");
 	const h = makePi(); await loadExtension(h.pi, "amend-gap"); await h.commands.work.handler("original", h.ctx()); await h.commands.amend.handler("change", h.ctx());
-	assert.match(h.notices.at(-1), /BRFX amendment capability unavailable/); assert.equal(h.executions.filter((x) => x.command === "brfx").length, 1);
+	assert.match(h.notices.at(-1), /associated Work Item was resolved successfully/); assert.equal(h.executions.filter((x) => x.command === "brfx").length, 1);
+});
+
+test("completed implementation remains the implicit /amend target without creating another Work Item", async () => {
+	const h = makePi({ workItemId: "WRK-COMPLETED" }); await loadExtension(h.pi, "amend-completed");
+	await h.commands.implement.handler("completed task", h.ctx());
+	const brfxCount = h.executions.filter((x) => x.command === "brfx").length;
+	const completedState = h.entries.filter((entry) => entry.customType === "brfx-sextant-control-plane-state").at(-1).data;
+	assert.equal(completedState.activeWorkflow, undefined);
+	assert.equal(completedState.lastCompletedWorkItem.workItemId, "WRK-COMPLETED");
+	await h.commands.amend.handler("record the completed task", h.ctx());
+	assert.equal(h.executions.filter((x) => x.command === "brfx").length, brfxCount);
+	assert.match(h.notices.at(-1), /associated Work Item was resolved successfully/);
+	assert.equal(h.entries.at(-2).data.resolution, "completed-workflow");
+	assert.equal((await h.handlers.tool_call({ toolName: "write", input: {} })).block, true);
+});
+
+test("completed Work Item association survives restoration and the latest completion wins", async () => {
+	const first = makePi({ workItemId: "WRK-FIRST" }); await loadExtension(first.pi, "amend-restore-first");
+	await first.commands.implement.handler("first task", first.ctx());
+	const second = makePi({ workItemId: "WRK-SECOND" }); await loadExtension(second.pi, "amend-restore-second");
+	await second.handlers.session_start({}, { sessionManager: { getEntries: () => first.entries } });
+	await second.commands.implement.handler("second task", second.ctx());
+	const third = makePi(); await loadExtension(third.pi, "amend-restore-third");
+	await third.handlers.session_start({}, { sessionManager: { getEntries: () => second.entries } });
+	await third.commands.amend.handler("amend latest", third.ctx());
+	assert.equal(third.executions.filter((x) => x.command === "brfx").length, 0);
+	assert.equal(third.entries.at(-2).data.workItemId, "WRK-SECOND");
+	assert.equal(third.entries.at(-2).data.resolution, "completed-workflow");
+});
+
+test("amend resolution prefers a valid unresolved active workflow", async () => {
+	const active = { status: "unresolved", workItemId: "WRK-ACTIVE", seedPath: "/repo/docs/work/WRK-ACTIVE/seed.md" };
+	const completed = { status: "completed", workItemId: "WRK-COMPLETED", seedPath: "/repo/docs/work/WRK-COMPLETED/seed.md" };
+	assert.equal(resolveAmendWorkItem(active, completed).source, "active-workflow");
+	assert.equal(resolveAmendWorkItem(active, completed).workItem.workItemId, "WRK-ACTIVE");
 });
 
 test("restored state distinguishes workflows and completed implement does not leak audit mutation", async () => {

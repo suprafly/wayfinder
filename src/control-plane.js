@@ -13,6 +13,28 @@ export const MUTATION_POLICIES = {
 	AMEND: "amend-closed",
 };
 
+export function workItemAssociation(state) {
+	if (!state?.workItemId || !state.seedPath) return undefined;
+	return {
+		workItemId: state.workItemId,
+		workItemDir: state.workItemDir,
+		seedPath: state.seedPath,
+		intent: state.intent,
+		intentFingerprint: state.intentFingerprint,
+		workflowKind: state.workflowKind,
+	};
+}
+
+export function resolveAmendWorkItem(activeWorkflow, lastCompletedWorkItem) {
+	if (activeWorkflow?.status === "unresolved" && workItemAssociation(activeWorkflow)) {
+		return { source: "active-workflow", workItem: workItemAssociation(activeWorkflow) };
+	}
+	if (workItemAssociation(lastCompletedWorkItem)) {
+		return { source: "completed-workflow", workItem: workItemAssociation(lastCompletedWorkItem) };
+	}
+	throw new ControlPlaneError("/amend could not resolve an associated BRFX Work Item; no active or completed Work Item is available.");
+}
+
 export async function discoverSextantConfig(cwd) {
 	for (const relativePath of ["architecture.yml", ".sextant.yml", "config/architecture.yml"]) {
 		try { await access(resolve(cwd, relativePath)); return resolve(cwd, relativePath); } catch { /* try next supported convention */ }
@@ -34,7 +56,7 @@ function recoverWorkItem(value, cwd) {
 	return { workItemId: match[1], workItemDir: dirname(seedPath), seedPath };
 }
 
-function fingerprint(intent) { return createHash("sha256").update(intent).digest("hex"); }
+export function fingerprint(intent) { return createHash("sha256").update(intent).digest("hex"); }
 
 function sameIntent(state, intent) { return state?.intentFingerprint === fingerprint(intent) && state.intent === intent; }
 
