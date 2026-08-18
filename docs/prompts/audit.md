@@ -13,7 +13,7 @@ The following exact seed/task intent is authoritative. Preserve it without rewri
 
 ## Procedure
 
-Use the harness-provided architectural orientation first. Begin read-only source exploration from its realization paths and ownership boundaries before broad repository search. Do not repeat deterministic Concept discovery or invent Concept or architecture IDs. Inspect repository source, configuration, documentation, and retained command/evidence read-only. Use existing Sextant evidence; request additional read-only Sextant explanations only when the supplied orientation is insufficient.
+Use the harness-provided architectural orientation first. Consume its Concepts, architectures, rules, and rule families before beginning read-only source exploration from supplied realization paths and ownership boundaries. Treat supplied rules as architectural constraints and inspect canonical owners before broad repository search. Do not repeat deterministic vocabulary discovery or invent Concept, architecture, or rule IDs. Inspect repository source, configuration, documentation, and retained command/evidence read-only. Use existing Sextant evidence; request additional read-only Sextant explanations only when the supplied orientation is insufficient.
 
 Distinguish facts directly supported by repository or Sextant evidence from inference. Identify relevant ownership boundaries, architecture compliance concerns, duplication, policy gaps, and the specific audit concerns requested by the seed. Report supporting paths and evidence for each finding. Report uncertainty and limitations explicitly. Separate pre-existing findings from task-specific findings where applicable.
 

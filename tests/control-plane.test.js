@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
-import { buildOrientationProjection, composeGovernedPrompt, createWorkflowTiming, discoverLatestWorkItem, discoverSextantConfig, elapsedForTiming, finishWorkflowTiming, formatElapsed, isMutatingBash, orientWithSextant, resolveAmendWorkItem, restoreControlPlaneState, selectDirectConcepts, transitionToGovernedTurn, updateWorkflowPhase } from "../src/control-plane.js";
+import { buildOrientationProjection, buildArchitecturalOrientationProjection, composeGovernedPrompt, createWorkflowTiming, deriveRuleFamilyCandidates, discoverLatestWorkItem, discoverSextantConfig, elapsedForTiming, finishWorkflowTiming, formatElapsed, isMutatingBash, orientWithSextant, parseOrientationInventory, resolveAmendWorkItem, restoreControlPlaneState, selectDirectArchitectures, selectDirectConcepts, selectDirectRules, selectRuleFamilies, transitionToGovernedTurn, updateWorkflowPhase } from "../src/control-plane.js";
 
 const result = (stdout, code = 0, stderr = "") => ({ stdout, stderr, code });
 const brfxOutput = (id = "WRK-01TEST--bounded") => JSON.stringify({ applied_changes: [{ path: `docs/work/${id}/seed.md`, operation: "create_file" }] });
@@ -376,4 +376,63 @@ test("governed timing status stops after agent_settled and sequential workflows 
 	const secondTiming = h.entries.filter((entry) => entry.customType === "brfx-sextant-control-plane-state").at(-1).data.timing;
 	assert.notEqual(secondTiming.started_at, firstTiming.started_at);
 	await h.handlers.agent_settled({}, h.ctx());
+});
+
+test("repository architectural inventory validates structured collections and matches architectures, rules, and families", () => {
+	assert.deepEqual(parseOrientationInventory({}).concepts, []);
+	assert.throws(() => parseOrientationInventory({ rule_details: {} }), /rule_details is not an array/);
+	const inventory = {
+		concepts: [{ id: "selection", title: "Selection" }],
+		architectures: [{ id: "editor_architecture", title: "Editor architecture" }],
+		rule_details: [
+			{ id: "ABC001", title: "Selection boundary" },
+			{ id: "ABC002", title: "Projection boundary" },
+			{ id: "NOISE", title: "Unrelated rule" },
+		],
+	};
+	assert.equal(selectDirectConcepts("SELECTION", inventory)[0].id, "selection");
+	assert.equal(selectDirectArchitectures("editor architecture", inventory)[0].id, "editor_architecture");
+	assert.equal(selectDirectRules("ABC001", inventory)[0].id, "ABC001");
+	assert.deepEqual(deriveRuleFamilyCandidates(inventory.rule_details).map((family) => family.id), ["ABC"]);
+	assert.equal(selectRuleFamilies("ABC", inventory.rule_details)[0].id, "ABC");
+	assert.deepEqual(selectRuleFamilies("NOI", inventory.rule_details), []);
+});
+
+test("rule-family derivation is generic, conservative, and bounded", () => {
+	const rules = Array.from({ length: 9 }, (_, index) => ({ id: `XYZ${String(index + 1).padStart(3, "0")}`, title: `Rule ${index + 1}` }));
+	const family = selectRuleFamilies("xyz", rules)[0];
+	assert.ok(family);
+	assert.equal(family.id, "XYZ");
+	const projection = buildArchitecturalOrientationProjection("xyz", { ruleFamilies: [{ ...family, relevantRules: rules.slice(0, 6), truncated: true }] }, 5000);
+	assert.match(projection.text, /XYZ/);
+	assert.match(projection.text, /family rules bounded deterministically/);
+	assert.equal(deriveRuleFamilyCandidates([{ id: "A1", title: "one" }, { id: "B2", title: "two" }]).length, 0);
+});
+
+test("architecture and rule orientation is front-loaded with byte-preserved assembled prompt", async () => {
+	const state = { workflowKind: "audit", status: "unresolved", intent: "Audit selection editor architecture ABC001 ABC", intentFingerprint: "x", orientationState: "pending", assemblyState: "pending", transitionState: "pending", mutationPolicy: "audit-read-only" };
+	const calls = [];
+	const runner = { run: async (_command, args) => {
+		calls.push(args);
+		if (args[0] === "explain" && args[1] === "--root") return result(JSON.stringify({ concepts: [{ id: "selection", title: "Selection" }], architectures: [{ id: "editor_architecture", title: "Editor architecture" }], rule_details: [{ id: "ABC001", title: "Selection boundary" }, { id: "ABC002", title: "Projection boundary" }] }));
+		if (args[1] === "architecture") return result(JSON.stringify({ target: { kind: "architecture", id: "editor_architecture" }, identity: { title: "Editor architecture" }, summary: { text: "Owns editor boundaries." }, composition: { direct_concepts: [{ id: "selection" }], transitive_concepts: [] }, relationships: [], realization: [], documents: [] }));
+		if (args[1] === "concept") return result(JSON.stringify({ target: { kind: "concept", id: "selection" }, identity: { title: "Selection" }, summary: { text: "Owns selection." }, architectures: [{ id: "editor_architecture" }], realization: { mappings: [{ value: "src/selection.ts" }], files: [] }, relationships: { outgoing: [], incoming: [] }, documents: [] }));
+		throw new Error(`unexpected command ${args.join(" ")}`);
+	} };
+	let oriented;
+	oriented = await orientWithSextant("/repo", runner, state, (next) => { oriented = next; }, () => {});
+	assert.deepEqual(oriented.directConceptIds, ["selection"]);
+	assert.deepEqual(oriented.directArchitectureIds, ["editor_architecture"]);
+	assert.deepEqual(oriented.directRuleIds, ["ABC001"]);
+	assert.deepEqual(oriented.matchedRuleFamilies.map((family) => family.id), ["ABC"]);
+	assert.ok(oriented.orientationProjection.indexOf("Directly matched Concepts:") < oriented.orientationProjection.indexOf("Directly matched architectures:"));
+	const assembled = "# exact Sextant output\n\nABC";
+	const governed = composeGovernedPrompt(oriented.orientationProjection, assembled);
+	assert.equal(governed.slice(governed.indexOf("# Governing repository prompt") + "# Governing repository prompt\n\n".length), assembled);
+	assert.equal(calls.filter((args) => args[1] === "architecture").length, 1);
+});
+
+test("zero architectural vocabulary matches explicitly without failing orientation", () => {
+	const projection = buildArchitecturalOrientationProjection("nothing", { directConcepts: [], relatedConcepts: [], directArchitectures: [], directRules: [], ruleFamilies: [], structuralContext: [] });
+	assert.match(projection.text, /No repository-declared architectural vocabulary matched deterministically/);
 });

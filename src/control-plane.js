@@ -14,6 +14,10 @@ export const MUTATION_POLICIES = {
 };
 
 export const DIRECT_CONCEPT_CAP = 3;
+export const DIRECT_ARCHITECTURE_CAP = 2;
+export const DIRECT_RULE_CAP = 5;
+export const MATCHED_RULE_FAMILY_CAP = 3;
+export const RULE_FAMILY_RULE_CAP = 6;
 export const RELATED_CONCEPT_CAP = 2;
 export const ORIENTATION_PROJECTION_MAX_BYTES = 12000;
 export const TIMED_WORKFLOW_KINDS = new Set(["implement", "audit", "amend"]);
@@ -154,7 +158,7 @@ const parseJson = (result, label) => {
 	try { return JSON.parse(result.stdout); } catch { throw new ControlPlaneError(`${label} returned non-JSON output: ${output(result)}`); }
 };
 
-function normalizeWords(value) {
+export function normalizeWords(value) {
 	return String(value ?? "")
 		.toLowerCase()
 		.normalize("NFKC")
@@ -162,6 +166,23 @@ function normalizeWords(value) {
 		.trim()
 		.split(/\s+/)
 		.filter(Boolean);
+}
+
+export function parseOrientationInventory(inventory) {
+	if (!inventory || typeof inventory !== "object" || Array.isArray(inventory)) {
+		throw new ControlPlaneError("Sextant architectural orientation returned a malformed JSON object");
+	}
+	for (const field of ["concepts", "architectures", "rule_details"]) {
+		if (inventory[field] !== undefined && !Array.isArray(inventory[field])) {
+			throw new ControlPlaneError(`Sextant architectural orientation field ${field} is not an array`);
+		}
+	}
+	return {
+		...inventory,
+		concepts: inventory.concepts ?? [],
+		architectures: inventory.architectures ?? [],
+		rule_details: inventory.rule_details ?? [],
+	};
 }
 
 function containsWholePhrase(intentWords, phraseWords) {
@@ -194,14 +215,91 @@ export function selectDirectConcepts(intent, inventory, cap = DIRECT_CONCEPT_CAP
 	return candidates.slice(0, cap);
 }
 
+function selectVocabularyMatches(intent, items, cap, kind) {
+	const intentWords = normalizeWords(intent);
+	const candidates = [];
+	for (const item of items ?? []) {
+		if (!item || typeof item.id !== "string") continue;
+		const idMatch = containsWholePhrase(intentWords, normalizeWords(item.id));
+		const titleMatch = containsWholePhrase(intentWords, normalizeWords(item.title));
+		if (!idMatch && !titleMatch) continue;
+		const sourceField = idMatch ? "id" : "title";
+		candidates.push({
+			id: item.id,
+			title: typeof item.title === "string" ? item.title : item.id,
+			score: idMatch ? 0 : 1,
+			match: { sourceField, reason: idMatch ? `whole-token ${kind} ID match: ${item.id}` : `whole-token ${kind} title match: ${item.title}` },
+		});
+	}
+	return candidates.sort((left, right) => left.score - right.score || left.id.localeCompare(right.id)).slice(0, cap);
+}
+
+export function selectDirectArchitectures(intent, inventory, cap = DIRECT_ARCHITECTURE_CAP) {
+	return selectVocabularyMatches(intent, inventory?.architectures, cap, "architecture");
+}
+
+const RULE_TITLE_STOPWORDS = new Set(["a", "an", "and", "are", "be", "by", "for", "from", "in", "is", "may", "must", "not", "of", "on", "or", "the", "to", "use", "with"]);
+
+export function selectDirectRules(intent, inventory, cap = DIRECT_RULE_CAP) {
+	const intentWords = normalizeWords(intent);
+	const intentWordSet = new Set(intentWords);
+	const candidates = [];
+	for (const rule of inventory?.rule_details ?? []) {
+		if (!rule || typeof rule.id !== "string") continue;
+		const idMatch = containsWholePhrase([...intentWords], normalizeWords(rule.id));
+		const titleWords = normalizeWords(rule.title);
+		const titleMatches = titleWords.filter((word) => !RULE_TITLE_STOPWORDS.has(word) && intentWordSet.has(word));
+		if (!idMatch && titleMatches.length === 0) continue;
+		const sourceField = idMatch ? "id" : "title";
+		candidates.push({
+			id: rule.id,
+			title: typeof rule.title === "string" ? rule.title : rule.id,
+			score: idMatch ? 0 : 1,
+			match: { sourceField, reason: idMatch ? `whole-token rule ID match: ${rule.id}` : `declared rule title token match: ${titleMatches.sort().join(", ")}` },
+		});
+	}
+	return candidates.sort((left, right) => left.score - right.score || left.id.localeCompare(right.id)).slice(0, cap);
+}
+
+function deriveRuleFamilies(rules) {
+	const groups = new Map();
+	for (const rule of rules ?? []) {
+		const match = typeof rule?.id === "string" ? rule.id.match(/^([A-Za-z]+)(\d+)$/) : undefined;
+		if (!match) continue;
+		const existing = groups.get(match[1]) ?? [];
+		existing.push({ ...rule, numericSuffix: match[2] });
+		groups.set(match[1], existing);
+	}
+	return [...groups.entries()]
+		.filter(([, members]) => new Set(members.map((member) => member.id)).size >= 2 && new Set(members.map((member) => member.numericSuffix)).size >= 2)
+		.map(([id, members]) => ({ id, rules: members.sort((left, right) => left.id.localeCompare(right.id)), reason: `derived from ${members.length} repository-declared alphabetic-prefix/numeric-suffix rule IDs` }))
+		.sort((left, right) => left.id.localeCompare(right.id));
+}
+
+export function selectRuleFamilies(intent, rules, cap = MATCHED_RULE_FAMILY_CAP) {
+	const intentWords = normalizeWords(intent);
+	return deriveRuleFamilies(rules).filter((family) => containsWholePhrase(intentWords, normalizeWords(family.id))).slice(0, cap).map((family) => ({
+		...family,
+		match: { sourceField: "derived_rule_id_family", reason: `whole-token rule family match: ${family.id}` },
+	}));
+}
+
+export function deriveRuleFamilyCandidates(rules) {
+	return deriveRuleFamilies(rules);
+}
+
 function conceptFromInventory(inventory, id) {
 	return (inventory?.concepts ?? []).find((concept) => concept?.id === id);
 }
 
 function architectureMembership(inventory, conceptId) {
 	return (inventory?.architectures ?? [])
-		.filter((architecture) => [...(architecture.direct_concepts ?? []), ...(architecture.transitive_concepts ?? [])].includes(conceptId))
+		.filter((architecture) => [...(architecture.direct_concepts ?? []), ...(architecture.transitive_concepts ?? [])].some((item) => (typeof item === "string" ? item : item?.id) === conceptId))
 		.sort((left, right) => String(left.id).localeCompare(String(right.id)));
+}
+
+function architectureConceptIds(architecture) {
+	return [...(architecture?.direct_concepts ?? []), ...(architecture?.transitive_concepts ?? [])].map((item) => typeof item === "string" ? item : item?.id).filter(Boolean);
 }
 
 function collectRelatedConceptIds(inventory, selected, explanations, cap = RELATED_CONCEPT_CAP) {
@@ -253,6 +351,39 @@ function projectConcept(concept, explanation) {
 	};
 }
 
+function projectArchitecture(architecture, explanation) {
+	const identity = explanation?.identity ?? {};
+	const composition = explanation?.composition ?? {};
+	const concepts = [...(composition.direct_concepts ?? []), ...(composition.transitive_concepts ?? [])]
+		.map((item) => typeof item === "string" ? item : item?.id).filter(Boolean);
+	const relationships = (explanation?.relationships ?? []).map((item) => {
+		if (!item || typeof item !== "object") return undefined;
+		return `${item.from ?? "(unspecified)"} ${item.type ?? "relates to"} ${item.to ?? "(unspecified)"}`;
+	}).filter(Boolean).sort();
+	const realization = (explanation?.realization ?? []).flatMap((item) => {
+		const value = item?.realization ?? item;
+		return [...(value?.mappings ?? []), ...(value?.files ?? [])].map((entry) => typeof entry === "string" ? entry : entry?.value ?? entry?.path).filter(Boolean);
+	});
+	return {
+		id: explanation?.target?.id ?? architecture?.id,
+		title: identity.title ?? architecture?.title ?? architecture?.id,
+		responsibility: explanation?.summary?.text ?? architecture?.summary ?? "Not supplied by Sextant.",
+		concepts: [...new Set(concepts)].sort(),
+		relationships: [...new Set(relationships)],
+		realization: [...new Set(realization)].sort(),
+		documents: (explanation?.documents ?? []).map((item) => item?.path).filter(Boolean).sort(),
+	};
+}
+
+function boundedFamilyRules(family, intent, cap = RULE_FAMILY_RULE_CAP) {
+	const intentWords = new Set(normalizeWords(intent));
+	const ranked = family.rules.map((rule) => {
+		const overlap = normalizeWords(rule.title).filter((word) => !RULE_TITLE_STOPWORDS.has(word) && intentWords.has(word));
+		return { ...rule, overlap, rank: overlap.length ? 0 : 1 };
+	}).sort((left, right) => left.rank - right.rank || right.overlap.length - left.overlap.length || left.id.localeCompare(right.id));
+	return { rules: ranked.slice(0, cap), truncated: ranked.length > cap };
+}
+
 function boundedProjection(value, maxBytes = ORIENTATION_PROJECTION_MAX_BYTES) {
 	const full = value.join("\n");
 	const bytes = Buffer.from(full, "utf8");
@@ -262,8 +393,16 @@ function boundedProjection(value, maxBytes = ORIENTATION_PROJECTION_MAX_BYTES) {
 	return { text, truncated: true };
 }
 
-export function buildOrientationProjection(intent, direct, related, maxBytes = ORIENTATION_PROJECTION_MAX_BYTES) {
-	const lines = ["# Wayfinder architectural orientation", "", "This orientation was resolved deterministically from the exact task intent using repository-declared Sextant Concepts.", "", "Directly matched Concepts:"];
+export function buildArchitecturalOrientationProjection(intent, orientation, maxBytes = ORIENTATION_PROJECTION_MAX_BYTES) {
+	const direct = orientation.directConcepts ?? [];
+	const related = orientation.relatedConcepts ?? [];
+	const architectures = orientation.directArchitectures ?? [];
+	const rules = orientation.directRules ?? [];
+	const families = orientation.ruleFamilies ?? [];
+	const structural = orientation.structuralContext ?? [];
+	const lines = ["# Wayfinder architectural orientation", "", "This orientation was resolved deterministically from the exact task intent using repository-declared Sextant architecture metadata."];
+	if (direct.length === 0 && architectures.length === 0 && rules.length === 0 && families.length === 0) lines.push("", "No repository-declared architectural vocabulary matched deterministically; do not invent Concept, architecture, or rule IDs.");
+	lines.push("", "Directly matched Concepts:");
 	if (direct.length === 0) lines.push("- none (no direct repository-declared Concepts matched deterministically; do not invent Concept or architecture IDs)");
 	for (const concept of direct) {
 		lines.push(`- ${concept.id} (${concept.title})`, `  match: ${concept.match.reason}`, `  responsibility: ${concept.responsibility || "Not supplied by Sextant."}`, `  containing architecture: ${concept.architectures.length ? concept.architectures.join(", ") : "none supplied"}`, "  realization:", ...(concept.realization.length ? concept.realization.map((path) => `    - ${path}`) : ["    - none supplied"]));
@@ -272,11 +411,35 @@ export function buildOrientationProjection(intent, direct, related, maxBytes = O
 	lines.push("", "Related Concepts:");
 	if (related.length === 0) lines.push("- none");
 	for (const concept of related) lines.push(`- ${concept.id} (${concept.title})`, `  reason: ${concept.reason}`, `  responsibility: ${concept.responsibility || "Not supplied by Sextant."}`);
+	lines.push("", "Directly matched architectures:");
+	if (architectures.length === 0) lines.push("- none");
+	for (const architecture of architectures) {
+		lines.push(`- ${architecture.id} (${architecture.title})`, `  match: ${architecture.match.reason}`, `  responsibility: ${architecture.responsibility}`);
+		if (architecture.concepts.length) lines.push(`  declared Concepts: ${architecture.concepts.join(", ")}`);
+		for (const path of architecture.realization) lines.push(`  realization: ${path}`);
+	}
+	lines.push("", "Directly matched rules:");
+	if (rules.length === 0) lines.push("- none");
+	for (const rule of rules) lines.push(`- ${rule.id} — ${rule.title}`, `  match: ${rule.match.reason}`);
+	lines.push("", "Matched rule families:");
+	if (families.length === 0) lines.push("- none");
+	for (const family of families) {
+		lines.push(`- ${family.id} (${family.reason})`);
+		for (const rule of family.relevantRules) lines.push(`  relevant rule: ${rule.id} — ${rule.title}`);
+		if (family.truncated) lines.push("  [family rules bounded deterministically]");
+	}
+	lines.push("", "Structurally related context:");
+	if (structural.length === 0) lines.push("- none");
+	for (const item of structural) lines.push(`- ${item}`);
 	lines.push("", "Relevant relationships:");
-	const relationships = direct.flatMap((concept) => concept.relationships.map((relationship) => `- ${relationship}`));
+	const relationships = [...direct.flatMap((concept) => concept.relationships.map((relationship) => `- ${relationship}`)), ...architectures.flatMap((architecture) => architecture.relationships.map((relationship) => `- ${relationship}`))];
 	lines.push(...(relationships.length ? relationships : ["- none supplied"]));
 	lines.push("", "Orientation constraints:", "- Begin initial source exploration from the supplied realization paths and ownership boundaries before broad repository search.", "- Do not invent Concept or architecture IDs.", "- Request additional Sextant explanation only if this supplied orientation is insufficient.");
 	return boundedProjection(lines, maxBytes);
+}
+
+export function buildOrientationProjection(intent, direct, related, maxBytes = ORIENTATION_PROJECTION_MAX_BYTES) {
+	return buildArchitecturalOrientationProjection(intent, { directConcepts: direct, relatedConcepts: related }, maxBytes);
 }
 
 export function composeGovernedPrompt(orientationProjection, assembledPrompt) {
@@ -362,8 +525,11 @@ export async function orientWithSextant(cwd, runner, state, onState, onEvidence)
 	const config = await discoverSextantConfig(cwd);
 	const args = ["explain", "--root", cwd, ...(config ? ["--config", config] : []), "--format", "json"];
 	const result = await runner.run("sextant", args, cwd);
-	const inventory = parseJson(result, "Sextant architectural orientation");
+	const inventory = parseOrientationInventory(parseJson(result, "Sextant architectural orientation"));
 	const directMatches = selectDirectConcepts(state.intent, inventory);
+	const directArchitectureMatches = selectDirectArchitectures(state.intent, inventory);
+	const directRuleMatches = selectDirectRules(state.intent, inventory);
+	const matchedRuleFamilies = selectRuleFamilies(state.intent, inventory.rule_details);
 	const explanations = [];
 	for (const match of directMatches) {
 		const conceptArgs = ["explain", "concept", match.id, "--root", cwd, ...(config ? ["--config", config] : []), "--format", "json"];
@@ -378,7 +544,35 @@ export async function orientWithSextant(cwd, runner, state, onState, onEvidence)
 	});
 	const relatedMatches = collectRelatedConceptIds(inventory, directMatches, explanations);
 	const related = relatedMatches.map((match) => ({ ...projectConcept(conceptFromInventory(inventory, match.id), {}), reason: match.reason }));
-	const projection = buildOrientationProjection(state.intent, direct, related);
+	const architectureExplanations = [];
+	for (const match of directArchitectureMatches) {
+		const architectureArgs = ["explain", "architecture", match.id, "--root", cwd, ...(config ? ["--config", config] : []), "--format", "json"];
+		const architectureResult = await runner.run("sextant", architectureArgs, cwd);
+		const explanation = parseJson(architectureResult, `Sextant architecture explanation ${match.id}`);
+		architectureExplanations.push({ id: match.id, result: architectureResult, ...explanation });
+	}
+	const directArchitectures = directArchitectureMatches.map((match, index) => ({
+		...projectArchitecture((inventory.architectures ?? []).find((architecture) => architecture?.id === match.id), architectureExplanations[index]),
+		match: match.match,
+		score: match.score,
+	}));
+	const familyProjections = matchedRuleFamilies.map((family) => {
+		const bounded = boundedFamilyRules(family, state.intent);
+		return { ...family, relevantRules: bounded.rules, truncated: bounded.truncated };
+	});
+	const structuralContext = [];
+	for (const architecture of directArchitectures) {
+		for (const conceptId of architecture.concepts) structuralContext.push(`architecture ${architecture.id} declares Concept ${conceptId}`);
+	}
+	for (const family of familyProjections) structuralContext.push(`rule family ${family.id} is established by ${family.rules.length} declared rule IDs`);
+	const projection = buildArchitecturalOrientationProjection(state.intent, {
+		directConcepts: direct,
+		relatedConcepts: related,
+		directArchitectures,
+		directRules: directRuleMatches,
+		ruleFamilies: familyProjections,
+		structuralContext: [...new Set(structuralContext)].sort(),
+	});
 	const next = {
 		...state,
 		orientationState: "succeeded",
@@ -387,6 +581,14 @@ export async function orientWithSextant(cwd, runner, state, onState, onEvidence)
 		orientationInventory: inventory,
 		directConceptIds: direct.map((concept) => concept.id),
 		conceptMatchReasons: Object.fromEntries(direct.map((concept) => [concept.id, { ...concept.match, score: concept.score }])),
+		directArchitectureIds: directArchitectures.map((architecture) => architecture.id),
+		architectureMatchReasons: Object.fromEntries(directArchitectures.map((architecture) => [architecture.id, { ...architecture.match, score: architecture.score }])),
+		directRuleIds: directRuleMatches.map((rule) => rule.id),
+		ruleMatchReasons: Object.fromEntries(directRuleMatches.map((rule) => [rule.id, { ...rule.match, score: rule.score }])),
+		ruleFamilyCandidates: deriveRuleFamilyCandidates(inventory.rule_details).map((family) => ({ id: family.id, ruleIds: family.rules.map((rule) => rule.id), reason: family.reason })),
+		matchedRuleFamilies: familyProjections.map((family) => ({ id: family.id, ruleIds: family.rules.map((rule) => rule.id), relevantRuleIds: family.relevantRules.map((rule) => rule.id), truncated: family.truncated, reason: family.reason })),
+		structuralExpansions: [...new Set(structuralContext)].sort(),
+		targetedArchitectureIds: directArchitectures.map((architecture) => architecture.id),
 		relatedConceptIds: related.map((concept) => concept.id),
 		relatedConceptReasons: Object.fromEntries(related.map((concept) => [concept.id, concept.reason])),
 		containingArchitectureIds: [...new Set(direct.flatMap((concept) => concept.architectures))].sort(),
@@ -400,6 +602,12 @@ export async function orientWithSextant(cwd, runner, state, onState, onEvidence)
 		selectedDirectConcepts: direct.map((concept) => ({ id: concept.id, match: concept.match, score: concept.score })),
 		relatedConcepts: related.map((concept) => ({ id: concept.id, reason: concept.reason })),
 		targetedConcepts: explanations.map(({ id, result: targetedResult, ...json }) => ({ id, command: ["sextant", "explain", "concept", id, "--root", cwd, ...(config ? ["--config", config] : []), "--format", "json"], result: targetedResult, json })),
+		targetedArchitectures: architectureExplanations.map(({ id, result: targetedResult, ...json }) => ({ id, command: ["sextant", "explain", "architecture", id, "--root", cwd, ...(config ? ["--config", config] : []), "--format", "json"], result: targetedResult, json })),
+		directArchitectures: directArchitectures.map(({ id, title, match, score, responsibility, concepts, realization }) => ({ id, title, match, score, responsibility, concepts, realization })),
+		directRules: directRuleMatches,
+		ruleFamilyCandidates: deriveRuleFamilyCandidates(inventory.rule_details).map((family) => ({ id: family.id, ruleIds: family.rules.map((rule) => rule.id), reason: family.reason })),
+		matchedRuleFamilies: familyProjections.map((family) => ({ id: family.id, reason: family.reason, ruleIds: family.rules.map((rule) => rule.id), relevantRuleIds: family.relevantRules.map((rule) => rule.id), truncated: family.truncated })),
+		structuralExpansions: [...new Set(structuralContext)].sort(),
 		projection: projection.text,
 		truncated: projection.truncated,
 	}, mutationPolicy: state.mutationPolicy });
