@@ -263,18 +263,25 @@ function boundedProjection(value, maxBytes = ORIENTATION_PROJECTION_MAX_BYTES) {
 }
 
 export function buildOrientationProjection(intent, direct, related, maxBytes = ORIENTATION_PROJECTION_MAX_BYTES) {
-	const lines = ["Architectural orientation", `Exact human intent: ${intent}`, "", "Directly matched Concepts:"];
-	if (direct.length === 0) lines.push("- none (zero direct lexical matches is valid)");
+	const lines = ["# Wayfinder architectural orientation", "", "This orientation was resolved deterministically from the exact task intent using repository-declared Sextant Concepts.", "", "Directly matched Concepts:"];
+	if (direct.length === 0) lines.push("- none (no direct repository-declared Concepts matched deterministically; do not invent Concept or architecture IDs)");
 	for (const concept of direct) {
 		lines.push(`- ${concept.id} (${concept.title})`, `  match: ${concept.match.reason}`, `  responsibility: ${concept.responsibility || "Not supplied by Sextant."}`, `  containing architecture: ${concept.architectures.length ? concept.architectures.join(", ") : "none supplied"}`, "  realization:", ...(concept.realization.length ? concept.realization.map((path) => `    - ${path}`) : ["    - none supplied"]));
-		for (const relationship of concept.relationships) lines.push(`  relationship: ${relationship}`);
 		for (const document of concept.documents) lines.push(`  document: ${document}`);
 	}
 	lines.push("", "Related Concepts:");
 	if (related.length === 0) lines.push("- none");
 	for (const concept of related) lines.push(`- ${concept.id} (${concept.title})`, `  reason: ${concept.reason}`, `  responsibility: ${concept.responsibility || "Not supplied by Sextant."}`);
-	lines.push("", "Guidance:", "Use these ownership boundaries and realization paths to guide focused source exploration.", "Do not invent additional Concept or architecture IDs. Request additional Sextant explanation only if supplied evidence is insufficient.");
+	lines.push("", "Relevant relationships:");
+	const relationships = direct.flatMap((concept) => concept.relationships.map((relationship) => `- ${relationship}`));
+	lines.push(...(relationships.length ? relationships : ["- none supplied"]));
+	lines.push("", "Orientation constraints:", "- Begin initial source exploration from the supplied realization paths and ownership boundaries before broad repository search.", "- Do not invent Concept or architecture IDs.", "- Request additional Sextant explanation only if this supplied orientation is insufficient.");
 	return boundedProjection(lines, maxBytes);
+}
+
+export function composeGovernedPrompt(orientationProjection, assembledPrompt) {
+	if (!orientationProjection) throw new ControlPlaneError("Cannot start a governed semantic turn without harness-owned architectural orientation.");
+	return `${orientationProjection}\n\n# Governing repository prompt\n\n${assembledPrompt}`;
 }
 
 function recoverWorkItem(value, cwd) {
@@ -413,13 +420,12 @@ export async function assemblePrompt(promptId, cwd, runner, state, onState, onEv
 }
 
 export async function transitionToGovernedTurn(prompt, state, transitioner, onState, onEvidence) {
-	const governedPrompt = state.orientationProjection
-		? `${prompt}\n\n---\n\nHarness-owned architectural orientation\n\n${state.orientationProjection}`
-		: prompt;
+	const governedPrompt = composeGovernedPrompt(state.orientationProjection, prompt);
+	const transitionAt = new Date().toISOString();
 	await transitioner.sendUserMessage(governedPrompt, { deliverAs: "followUp", expandPromptTemplates: false });
-	const next = { ...state, status: "completed", transitionState: "succeeded", mutationPolicy: state.workflowKind === "implement" ? MUTATION_POLICIES.IMPLEMENT : state.mutationPolicy };
+	const next = { ...state, status: "completed", transitionState: "succeeded", transitionAt, governedMessageComposed: true, mutationPolicy: state.workflowKind === "implement" ? MUTATION_POLICIES.IMPLEMENT : state.mutationPolicy };
 	onState(next);
-	onEvidence({ commandKind: state.workflowKind, workItemId: state.workItemId, promptId: state.promptId, transition: "succeeded", mutationPolicy: next.mutationPolicy });
+	onEvidence({ commandKind: state.workflowKind, workItemId: state.workItemId, promptId: state.promptId, transition: { status: "succeeded", timestamp: transitionAt, orientationFirst: true, orientationBytes: Buffer.byteLength(state.orientationProjection), assembledPromptBytes: Buffer.byteLength(prompt) }, governedMessageComposed: true, mutationPolicy: next.mutationPolicy });
 	return next;
 }
 

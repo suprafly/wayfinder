@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
-import { buildOrientationProjection, createWorkflowTiming, discoverLatestWorkItem, discoverSextantConfig, elapsedForTiming, finishWorkflowTiming, formatElapsed, isMutatingBash, orientWithSextant, resolveAmendWorkItem, restoreControlPlaneState, selectDirectConcepts, transitionToGovernedTurn, updateWorkflowPhase } from "../src/control-plane.js";
+import { buildOrientationProjection, composeGovernedPrompt, createWorkflowTiming, discoverLatestWorkItem, discoverSextantConfig, elapsedForTiming, finishWorkflowTiming, formatElapsed, isMutatingBash, orientWithSextant, resolveAmendWorkItem, restoreControlPlaneState, selectDirectConcepts, transitionToGovernedTurn, updateWorkflowPhase } from "../src/control-plane.js";
 
 const result = (stdout, code = 0, stderr = "") => ({ stdout, stderr, code });
 const brfxOutput = (id = "WRK-01TEST--bounded") => JSON.stringify({ applied_changes: [{ path: `docs/work/${id}/seed.md`, operation: "create_file" }] });
@@ -105,6 +105,16 @@ test("/audit uses audit prompt and remains read-only after transition", async ()
 	assert.equal(h.executions.at(-1).args[2], "audit"); assert.equal(h.messages.length, 1);
 	assert.equal((await h.handlers.tool_call({ toolName: "write", input: {} })).block, true);
 	assert.equal((await h.handlers.tool_call({ toolName: "bash", input: { command: "touch new-file" } })).block, true);
+});
+
+test("repository semantic prompts delegate Concept discovery to the harness", async () => {
+	const implement = await readFile(new URL("../docs/prompts/implement.md", import.meta.url), "utf8");
+	const audit = await readFile(new URL("../docs/prompts/audit.md", import.meta.url), "utf8");
+	for (const prompt of [implement, audit]) {
+		assert.match(prompt, /harness-provided architectural orientation|harness supplies a bounded architectural orientation/i);
+		assert.match(prompt, /realization paths|realization evidence/i);
+		assert.doesNotMatch(prompt, /determine relevant (architecture|Concept) IDs|discover relevant Concepts from scratch/i);
+	}
 });
 
 test("audit restoration preserves workflow kind", async () => {
@@ -229,9 +239,22 @@ test("Concept selection is conservative, normalized, capped, and records field r
 
 test("governed transition carries assembled Sextant prompt plus harness orientation", async () => {
 	const messages = [];
-	await transitionToGovernedTurn("assembled prompt", { workflowKind: "audit", promptId: "audit", orientationProjection: "Architectural orientation\n- release", mutationPolicy: "audit-read-only" }, { sendUserMessage: async (prompt) => messages.push(prompt) }, () => {}, () => {});
-	assert.match(messages[0], /^assembled prompt/);
-	assert.match(messages[0], /Harness-owned architectural orientation/);
+	const assembled = "assembled prompt";
+	await transitionToGovernedTurn(assembled, { workflowKind: "audit", promptId: "audit", orientationProjection: "# Wayfinder architectural orientation\n- release", mutationPolicy: "audit-read-only" }, { sendUserMessage: async (prompt) => messages.push(prompt) }, () => {}, () => {});
+	assert.match(messages[0], /^# Wayfinder architectural orientation/);
+	assert.match(messages[0], /# Governing repository prompt/);
+	assert.equal(messages[0].endsWith(assembled), true);
+	assert.equal(composeGovernedPrompt("orientation", assembled).endsWith(assembled), true);
+});
+
+test("/implement and /audit both front-load the visible Wayfinder orientation", async () => {
+	for (const kind of ["implement", "audit"]) {
+		const h = makePi(); await loadExtension(h.pi, `front-load-${kind}`);
+		await h.commands[kind].handler("inspect the repository", h.ctx());
+		assert.match(h.messages[0], /^# Wayfinder architectural orientation/);
+		assert.ok(h.messages[0].indexOf("# Governing repository prompt") > 0);
+		assert.ok(h.messages[0].endsWith(`assembled ${kind}`));
+	}
 });
 
 test("targeted orientation only explains direct matches and projects bounded evidence", async () => {
@@ -249,6 +272,60 @@ test("targeted orientation only explains direct matches and projects bounded evi
 	assert.match(state.orientationProjection, /src\/release/);
 	assert.equal(evidence[0].orientation.targetedConcepts.length, 1);
 	assert.equal(state.orientationTruncated, false);
+});
+
+test("matched realization paths are front-loaded and exact intent drives selection", async () => {
+	const h = makePi({ exec: async (command, args) => {
+		if (command === "brfx") return result(brfxOutput());
+		if (args[0] === "explain" && args[1] === "concept") return result(JSON.stringify({ target: { id: "release" }, identity: { title: "Release" }, summary: { text: "Immutable artifact" }, realization: { mappings: [{ value: "src/release/**" }], files: [{ path: "src/release/index.ts" }] }, relationships: { outgoing: [], incoming: [] }, architectures: [] }));
+		if (args[0] === "explain") return result(JSON.stringify({ concepts: [{ id: "release", title: "Release", summary: "Immutable artifact" }], architectures: [] }));
+		return result("assembled implement");
+	} });
+	await loadExtension(h.pi, "front-load-realization");
+	await h.commands.implement.handler("please inspect release", h.ctx());
+	assert.match(h.messages[0], /- release \(Release\)/);
+	assert.match(h.messages[0], /src\/release\/\*\*/);
+	assert.ok(h.messages[0].indexOf("src/release") < h.messages[0].indexOf("# Governing repository prompt"));
+});
+
+test("zero-match orientation is explicit and missing orientation cannot transition", async () => {
+	const h = makePi(); await loadExtension(h.pi, "front-load-zero");
+	await h.commands.audit.handler("unrelated wording", h.ctx());
+	assert.match(h.messages[0], /no direct repository-declared Concepts matched deterministically/);
+	assert.match(h.messages[0], /Do not invent Concept or architecture IDs/);
+	await assert.rejects(() => transitionToGovernedTurn("assembled", { workflowKind: "audit" }, { sendUserMessage: async () => { throw new Error("should not send"); } }, () => {}, () => {}), /without harness-owned architectural orientation/);
+});
+
+test("targeted Concept failure and assembly failure stop governed transition", async () => {
+	const conceptFailure = makePi({ exec: async (command, args) => {
+		if (command === "brfx") return result(brfxOutput());
+		if (args[0] === "explain" && args[1] === "concept") return result("", 2, "concept failed");
+		return result(JSON.stringify({ concepts: [{ id: "release", title: "Release" }], architectures: [] }));
+	} });
+	await loadExtension(conceptFailure.pi, "front-load-concept-failure"); await conceptFailure.commands.implement.handler("inspect release", conceptFailure.ctx());
+	assert.equal(conceptFailure.messages.length, 0);
+
+	const assemblyFailure = makePi({ exec: async (command, args) => {
+		if (command === "brfx") return result(brfxOutput());
+		if (args[0] === "prompt") return result("", 2, "assembly failed");
+		return result(JSON.stringify({ concepts: [], architectures: [] }));
+	} });
+	await loadExtension(assemblyFailure.pi, "front-load-assembly-failure"); await assemblyFailure.commands.audit.handler("inspect", assemblyFailure.ctx());
+	assert.equal(assemblyFailure.messages.length, 0);
+});
+
+test("successful orientation is reused on compatible restored retry and not reused for new intent", async () => {
+	const first = makePi({ exec: async (command, args) => {
+		if (command === "brfx") return result(brfxOutput());
+		if (args[0] === "prompt") return result("", 2, "assembly failed");
+		return result(JSON.stringify({ concepts: [], architectures: [] }));
+	} });
+	await loadExtension(first.pi, "front-load-restore-first"); await first.commands.implement.handler("same intent", first.ctx());
+	const second = makePi(); await loadExtension(second.pi, "front-load-restore-second"); await second.handlers.session_start({}, { sessionManager: { getEntries: () => first.entries } });
+	await second.commands.implement.handler("new intent", second.ctx());
+	assert.match(second.notices.at(-1), /unresolved workflow already exists/);
+	await second.commands.implement.handler("same intent", second.ctx());
+	assert.equal(second.executions.filter((entry) => entry.command === "sextant" && entry.args[0] === "explain").length, 0);
 });
 
 test("orientation projection has a deterministic byte bound and records truncation", () => {
