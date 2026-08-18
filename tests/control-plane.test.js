@@ -59,6 +59,62 @@ test("does not open gate when governing transition fails", async () => {
 	await assert.rejects(runImplementation("task", "/repo", h.runner, { sendUserMessage: async () => { throw new Error("transition failed"); } }, (x) => evidence.push(x)), /transition failed/);
 	assert.equal(evidence.at(-1).mutationGate, "closed");
 });
+test("persists a Work Item immediately and reuses it for unresolved retries", async () => {
+	const handlers = {}, commands = {}, entries = [], executions = [];
+	let setupAttempt = 0;
+	const pi = {
+		on: (name, handler) => { handlers[name] = handler; },
+		registerCommand: (name, options) => { commands[name] = options; },
+		appendEntry: (type, data) => entries.push({ type, data }), sendUserMessage: async () => {},
+		exec: async (command, args, options) => {
+			executions.push({ command, args, options });
+			if (command === "brfx") return result(brfxOutput("WRK-RETRY"));
+			if (setupAttempt === 0 && args[0] === "explain") return result("", 2, "orientation unavailable");
+			return args[0] === "explain" ? result("{}") : result("assembled prompt");
+		},
+	};
+	const extension = await import("../extensions/brfx-sextant-control-plane.js?retry");
+	extension.default(pi);
+	const ctx = { cwd: "/repo", signal: undefined, ui: { notify: () => {} } };
+	await commands.implement.handler("retry this exact intent", ctx);
+	assert.equal(executions.filter((x) => x.command === "brfx").length, 1);
+	assert.equal(entries.find((x) => x.type === "brfx-sextant-control-plane-state").data.status, "unresolved");
+	setupAttempt = 1;
+	await commands.implement.handler("retry this exact intent", ctx);
+	assert.equal(executions.filter((x) => x.command === "brfx").length, 1);
+	assert.equal(executions.filter((x) => x.command === "sextant").length, 3);
+	assert.equal(entries.at(-1).data.status, "completed");
+});
+test("restores unresolved Work Item state from the Pi session", async () => {
+	const handlers = {}, commands = {}, executions = [];
+	const state = { intent: "restored intent", workItemId: "WRK-RESTORED", seedPath: "/repo/docs/work/WRK-RESTORED/seed.md", status: "unresolved" };
+	const pi = {
+		on: (name, handler) => { handlers[name] = handler; },
+		registerCommand: (name, options) => { commands[name] = options; }, appendEntry: () => {}, sendUserMessage: async () => {},
+		exec: async (command, args) => { executions.push({ command, args }); return command === "sextant" && args[0] === "explain" ? result("{}") : result("assembled prompt"); },
+	};
+	const extension = await import("../extensions/brfx-sextant-control-plane.js?restore");
+	extension.default(pi);
+	await handlers.session_start({}, { sessionManager: { getEntries: () => [{ type: "custom", customType: "brfx-sextant-control-plane-state", data: state }] } });
+	await commands.implement.handler(state.intent, { cwd: "/repo", signal: undefined, ui: { notify: () => {} } });
+	assert.equal(executions.some((x) => x.command === "brfx"), false);
+	assert.deepEqual(executions[0].args, ["explain", "--root", "/repo", "--format", "json"]);
+});
+test("rejects a different intent while an unresolved Work Item is active", async () => {
+	const handlers = {}, commands = {}, notices = [], entries = [];
+	const pi = {
+		on: (name, handler) => { handlers[name] = handler; }, registerCommand: (name, options) => { commands[name] = options; },
+		appendEntry: (type, data) => entries.push({ type, data }), sendUserMessage: async () => {},
+		exec: async (command, args) => command === "brfx" ? result(brfxOutput("WRK-ACTIVE")) : result("", 2, "blocked"),
+	};
+	const extension = await import("../extensions/brfx-sextant-control-plane.js?conflict");
+	extension.default(pi);
+	const ctx = { cwd: "/repo", signal: undefined, ui: { notify: (message) => notices.push(message) } };
+	await commands.implement.handler("first intent", ctx);
+	await commands.implement.handler("different intent", ctx);
+	assert.match(notices.at(-1), /retry its exact intent/);
+	assert.equal(entries.filter((x) => x.type === "brfx-sextant-control-plane-state").length, 1);
+});
 test("detects common shell writes conservatively", () => {
 	assert.equal(isMutatingBash("echo hi > file.txt"), true); assert.equal(isMutatingBash("git status --short"), false); assert.equal(isMutatingBash("sed -i 's/a/b/' file"), true); assert.equal(isMutatingBash("find src -type f"), false);
 });

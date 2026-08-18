@@ -38,20 +38,31 @@ export function isMutatingBash(command) {
 	return /(^|\s)(npm|pnpm|yarn|bun)\s+(install|add|remove|uninstall|update|link|publish)(\s|$)/.test(s);
 }
 
-export async function runImplementation(intent, cwd, runner, transitioner, onEvidence) {
+export async function runImplementation(intent, cwd, runner, transitioner, onEvidence, options = {}) {
 	if (intent.trim().length === 0) throw new ControlPlaneError("/implement requires human intent");
+	if (options.existingWorkItem && options.existingWorkItem.intent !== intent) {
+		throw new ControlPlaneError("An unresolved /implement workflow already exists in this Pi session; retry its exact intent or start a new session.");
+	}
 	const evidence = { intent, mutationGate: "closed" };
 	onEvidence(evidence);
-	const tempRoot = await mkdtemp(join(tmpdir(), "pi-brfx-seed-"));
-	const seed = join(tempRoot, "seed.md");
-	await writeFile(seed, intent, "utf8");
-	const slug = `implement-${createHash("sha256").update(intent).digest("hex").slice(0, 16)}`;
+	let tempRoot;
 	try {
 		const sextantConfig = await discoverSextantConfig(cwd);
-		const brfxArgs = ["work", "new", slug, "--seed", seed, "--root", cwd, "--format", "json"];
-		const brfxResult = await runner.run("brfx", brfxArgs, cwd);
-		const item = workItem(json(brfxResult, "BRFX Work Item creation"), cwd);
-		evidence.brfx = { command: ["brfx", ...brfxArgs], result: brfxResult, workItemId: item.id, seedPath: item.seedPath };
+		let item;
+		if (options.existingWorkItem) {
+			item = { id: options.existingWorkItem.workItemId, seedPath: options.existingWorkItem.seedPath };
+			evidence.brfx = { reused: true, command: [], result: null, workItemId: item.id, seedPath: item.seedPath };
+		} else {
+			tempRoot = await mkdtemp(join(tmpdir(), "pi-brfx-seed-"));
+			const seed = join(tempRoot, "seed.md");
+			await writeFile(seed, intent, "utf8");
+			const slug = `implement-${createHash("sha256").update(intent).digest("hex").slice(0, 16)}`;
+			const brfxArgs = ["work", "new", slug, "--seed", seed, "--root", cwd, "--format", "json"];
+			const brfxResult = await runner.run("brfx", brfxArgs, cwd);
+			item = workItem(json(brfxResult, "BRFX Work Item creation"), cwd);
+			evidence.brfx = { command: ["brfx", ...brfxArgs], result: brfxResult, workItemId: item.id, seedPath: item.seedPath };
+			options.onWorkItem?.({ intent, workItemId: item.id, seedPath: item.seedPath, status: "unresolved" });
+		}
 		onEvidence({ ...evidence });
 		const orientationArgs = ["explain", "--root", cwd, ...(sextantConfig ? ["--config", sextantConfig] : []), "--format", "json"];
 		const orientationResult = await runner.run("sextant", orientationArgs, cwd);
@@ -73,5 +84,7 @@ export async function runImplementation(intent, cwd, runner, transitioner, onEvi
 		evidence.failure = error instanceof Error ? error.message : String(error);
 		onEvidence({ ...evidence });
 		throw error;
-	} finally { await rm(tempRoot, { recursive: true, force: true }); }
+	} finally {
+		if (tempRoot) await rm(tempRoot, { recursive: true, force: true });
+	}
 }
