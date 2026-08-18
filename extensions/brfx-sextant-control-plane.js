@@ -1,43 +1,96 @@
-import { ControlPlaneError, isMutatingBash, runImplementation } from "../src/control-plane.js";
+import {
+	ControlPlaneError,
+	MUTATION_POLICIES,
+	assemblePrompt,
+	establishWork,
+	isMutatingBash,
+	orientWithSextant,
+	restoreWork,
+	transitionToGovernedTurn,
+} from "../src/control-plane.js";
 
 export default function (pi) {
-	let mutationGate = "closed";
-	let activeWorkItem;
+	let activeWorkflow;
+	let mutationPolicy = MUTATION_POLICIES.WORK;
+
+	const persistState = (state) => {
+		activeWorkflow = state;
+		pi.appendEntry("brfx-sextant-control-plane-state", state);
+	};
+	const recordEvidence = (evidence) => pi.appendEntry("brfx-sextant-control-plane", evidence);
+	const runner = (ctx) => ({ run: (command, args, cwd) => pi.exec(command, args, { cwd, signal: ctx.signal }) });
+
 	pi.on("session_start", async (_event, ctx) => {
-		activeWorkItem = undefined;
+		activeWorkflow = undefined;
 		for (const entry of ctx.sessionManager.getEntries()) {
-			if (entry.type === "custom" && entry.customType === "brfx-sextant-control-plane-state") activeWorkItem = entry.data;
+			if (entry.type === "custom" && entry.customType === "brfx-sextant-control-plane-state") activeWorkflow = entry.data;
 		}
+		mutationPolicy = MUTATION_POLICIES.WORK;
 	});
+
 	pi.on("tool_call", async (event) => {
-		if (mutationGate === "open") return;
-		if (event.toolName === "write" || event.toolName === "edit") return { block: true, reason: "Mutation gate is closed until /implement completes BRFX, Sextant orientation, assembly, and prompt transition." };
-		if (event.toolName === "bash" && isMutatingBash(event.input.command)) return { block: true, reason: "Mutation gate blocked a mutating bash command until /implement completes." };
+		if (mutationPolicy === MUTATION_POLICIES.IMPLEMENT) return;
+		if (event.toolName === "write" || event.toolName === "edit") return { block: true, reason: `Mutation policy ${mutationPolicy} blocks repository writes.` };
+		if (event.toolName === "bash" && isMutatingBash(event.input.command)) return { block: true, reason: `Mutation policy ${mutationPolicy} blocks mutating shell commands.` };
 	});
-	pi.registerCommand("implement", {
-		description: "Create a BRFX Work Item and enter a Sextant-governed implementation turn",
-		handler: async (intent, ctx) => {
-			mutationGate = "closed";
-			if (activeWorkItem?.status === "unresolved" && activeWorkItem.intent !== intent) {
-				ctx.ui.notify("An unresolved /implement workflow already exists; retry its exact intent or start a new Pi session.", "error");
+
+	async function establish(kind, intent, ctx) {
+		const state = await establishWork(intent, ctx.cwd, runner(ctx), activeWorkflow, persistState, recordEvidence, kind);
+		mutationPolicy = state.mutationPolicy;
+		return state;
+	}
+
+	async function orientAssemble(kind, state, promptId, ctx) {
+		state = await orientWithSextant(ctx.cwd, runner(ctx), state, persistState, recordEvidence);
+		const assembled = await assemblePrompt(promptId, ctx.cwd, runner(ctx), state, persistState, recordEvidence);
+		return { state: assembled.state, prompt: assembled.prompt };
+	}
+
+	async function governed(kind, state, promptId, ctx) {
+		const assembled = await orientAssemble(kind, state, promptId, ctx);
+		state = await transitionToGovernedTurn(assembled.prompt, assembled.state, { sendUserMessage: (prompt, options) => pi.sendUserMessage(prompt, options) }, persistState, recordEvidence);
+		mutationPolicy = state.mutationPolicy;
+		return state;
+	}
+
+	async function handle(kind, intent, ctx) {
+		mutationPolicy = MUTATION_POLICIES.WORK;
+		try {
+			if (kind === "amend") {
+				if (!activeWorkflow?.workItemId || activeWorkflow.status === "completed") throw new ControlPlaneError("/amend requires an active existing BRFX Work Item; run /work <intent> first.");
+				throw new ControlPlaneError("BRFX amendment capability unavailable: the installed CLI exposes work new, work finding, and work run, but no supported amendment operation. No amendment file was created.");
+			}
+			if (kind === "work") {
+				const state = await establish(kind, intent, ctx);
+				ctx.ui.notify(`Work Item ${state.workItemId} ready at ${state.seedPath}`, "info");
 				return;
 			}
-			try {
-				await runImplementation(intent, ctx.cwd, { run: (command, args, cwd) => pi.exec(command, args, { cwd, signal: ctx.signal }) }, { sendUserMessage: (prompt, options) => pi.sendUserMessage(prompt, options) }, (evidence) => pi.appendEntry("brfx-sextant-control-plane", evidence), {
-					existingWorkItem: activeWorkItem?.status === "unresolved" ? activeWorkItem : undefined,
-					onWorkItem: (state) => {
-						activeWorkItem = state;
-						pi.appendEntry("brfx-sextant-control-plane-state", state);
-					},
-				});
-				activeWorkItem = { ...activeWorkItem, status: "completed" };
-				pi.appendEntry("brfx-sextant-control-plane-state", activeWorkItem);
-				mutationGate = "open";
-				ctx.ui.notify("BRFX Work Item and Sextant governing prompt ready; mutation gate open.", "info");
-			} catch (error) {
-				mutationGate = "closed";
-				ctx.ui.notify(`Implementation setup failed; mutation gate remains closed: ${error instanceof ControlPlaneError ? error.message : String(error)}`, "error");
+			if (kind === "assemble") {
+				const promptId = intent.trim();
+				let state = await restoreWork(activeWorkflow, kind, promptId);
+				state = { ...state, mutationPolicy: MUTATION_POLICIES.ASSEMBLE };
+				persistState(state);
+				state = (await orientAssemble(kind, state, promptId, ctx)).state;
+				state = { ...state, status: "completed", mutationPolicy: MUTATION_POLICIES.ASSEMBLE };
+				persistState(state);
+				mutationPolicy = MUTATION_POLICIES.ASSEMBLE;
+				ctx.ui.notify(`Sextant prompt ${promptId} assembled for Work Item ${state.workItemId}.`, "info");
+				return;
 			}
-		},
-	});
+			const state = await establish(kind, intent, ctx);
+			const completed = await governed(kind, state, kind, ctx);
+			mutationPolicy = completed.mutationPolicy;
+			ctx.ui.notify(`Governed ${kind} workflow ready for Work Item ${completed.workItemId}.`, "info");
+		} catch (error) {
+			mutationPolicy = MUTATION_POLICIES.WORK;
+			recordEvidence({ commandKind: kind, failure: error instanceof Error ? error.message : String(error), mutationPolicy });
+			ctx.ui.notify(`${kind} setup failed; mutation remains closed: ${error instanceof ControlPlaneError ? error.message : String(error)}`, "error");
+		}
+	}
+
+	pi.registerCommand("work", { description: "Create or restore a BRFX Work Item", handler: (intent, ctx) => handle("work", intent, ctx) });
+	pi.registerCommand("assemble", { description: "Assemble a Sextant prompt for the active Work Item", handler: (promptId, ctx) => handle("assemble", promptId, ctx) });
+	pi.registerCommand("implement", { description: "Create or restore a Work Item and enter a governed implementation turn", handler: (intent, ctx) => handle("implement", intent, ctx) });
+	pi.registerCommand("audit", { description: "Create or restore a Work Item and enter a read-only governed audit turn", handler: (intent, ctx) => handle("audit", intent, ctx) });
+	pi.registerCommand("amend", { description: "Enter the governed amendment workflow when BRFX supports it", handler: (intent, ctx) => handle("amend", intent, ctx) });
 }
