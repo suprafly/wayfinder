@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { access, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { access, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
@@ -67,6 +67,24 @@ export function resolveAmendWorkItem(activeWorkflow, lastCompletedWorkItem) {
 		return { source: "completed-workflow", workItem: workItemAssociation(lastCompletedWorkItem) };
 	}
 	throw new ControlPlaneError("/amend could not resolve an associated BRFX Work Item; no active or completed Work Item is available.");
+}
+
+export async function discoverLatestWorkItem(cwd) {
+	let entries;
+	try { entries = await readdir(resolve(cwd, "docs/work"), { withFileTypes: true }); } catch { return undefined; }
+	const candidates = entries
+		.filter((entry) => entry.isDirectory())
+		.map((entry) => {
+			const match = entry.name.match(/^(WRK-[A-Za-z0-9]+)--/);
+			return match ? { workItemId: match[1], workItemDir: resolve(cwd, "docs/work", entry.name), seedPath: resolve(cwd, "docs/work", entry.name, "seed.md") } : undefined;
+		})
+		.filter(Boolean);
+	const ids = new Set(candidates.map((candidate) => candidate.workItemId));
+	if (ids.size !== candidates.length) throw new ControlPlaneError("/amend found ambiguous duplicate BRFX Work Item IDs in docs/work.");
+	for (const candidate of candidates.sort((left, right) => right.workItemId < left.workItemId ? -1 : right.workItemId > left.workItemId ? 1 : 0)) {
+		try { await access(candidate.seedPath); return { source: "repository-latest-work-item", workItem: candidate }; } catch { /* ignore incomplete directories */ }
+	}
+	return undefined;
 }
 
 export async function discoverSextantConfig(cwd) {

@@ -6,6 +6,7 @@ import {
 	isMutatingBash,
 	orientWithSextant,
 	fingerprint,
+	discoverLatestWorkItem,
 	resolveAmendWorkItem,
 	restoreControlPlaneState,
 	restoreWork,
@@ -75,7 +76,14 @@ export default function (pi) {
 			if (kind === "amend") {
 				let resolution;
 				try {
-					resolution = resolveAmendWorkItem(activeWorkflow, lastCompletedWorkItem);
+					try {
+						resolution = resolveAmendWorkItem(activeWorkflow, lastCompletedWorkItem);
+					} catch (error) {
+						if (!(error instanceof ControlPlaneError)) throw error;
+						resolution = await discoverLatestWorkItem(ctx.cwd);
+						if (!resolution) throw error;
+						lastCompletedWorkItem = resolution.workItem;
+					}
 				} catch (error) {
 					recordEvidence({ commandKind: kind, intent, intentFingerprint: fingerprint(intent), resolution: "none", mutationPolicy: MUTATION_POLICIES.AMEND });
 					throw error;

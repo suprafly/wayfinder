@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
-import { discoverSextantConfig, isMutatingBash, resolveAmendWorkItem, restoreControlPlaneState } from "../src/control-plane.js";
+import { discoverLatestWorkItem, discoverSextantConfig, isMutatingBash, resolveAmendWorkItem, restoreControlPlaneState } from "../src/control-plane.js";
 
 const result = (stdout, code = 0, stderr = "") => ({ stdout, stderr, code });
 const brfxOutput = (id = "WRK-01TEST--bounded") => JSON.stringify({ applied_changes: [{ path: `docs/work/${id}/seed.md`, operation: "create_file" }] });
@@ -166,6 +166,20 @@ test("restoration migrates legacy completed state and selects the greatest Work 
 	]);
 	assert.equal(restored.activeWorkflow, undefined);
 	assert.equal(restored.lastCompletedWorkItem.workItemId, "WRK-01M0ZZZZZZZZZZZZZZZZZZZZZZ");
+});
+
+test("repository fallback resolves the greatest canonical Work Item ULID", async () => {
+	const latest = await discoverLatestWorkItem("/home/x24/projects/tiger_radio");
+	assert.equal(latest.source, "repository-latest-work-item");
+	assert.equal(latest.workItem.workItemId, "WRK-01M0BCXF0MEDQNEF6ZW6MQR5Q3");
+});
+
+test("/amend uses repository fallback after installation without creating a Work Item", async () => {
+	const h = makePi(); await loadExtension(h.pi, "amend-repository-fallback");
+	await h.commands.amend.handler("record the amendment", h.ctx("/home/x24/projects/tiger_radio"));
+	assert.equal(h.executions.filter((x) => x.command === "brfx").length, 0);
+	assert.match(h.notices.at(-1), /associated Work Item was resolved successfully/);
+	assert.equal(h.entries.at(-2).data.workItemId, "WRK-01M0BCXF0MEDQNEF6ZW6MQR5Q3");
 });
 
 test("restored state distinguishes workflows and completed implement does not leak audit mutation", async () => {
