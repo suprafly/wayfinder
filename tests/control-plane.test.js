@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
-import { discoverLatestWorkItem, discoverSextantConfig, isMutatingBash, resolveAmendWorkItem, restoreControlPlaneState } from "../src/control-plane.js";
+import { buildOrientationProjection, discoverLatestWorkItem, discoverSextantConfig, isMutatingBash, orientWithSextant, resolveAmendWorkItem, restoreControlPlaneState, selectDirectConcepts, transitionToGovernedTurn } from "../src/control-plane.js";
 
 const result = (stdout, code = 0, stderr = "") => ({ stdout, stderr, code });
 const brfxOutput = (id = "WRK-01TEST--bounded") => JSON.stringify({ applied_changes: [{ path: `docs/work/${id}/seed.md`, operation: "create_file" }] });
@@ -100,6 +100,7 @@ test("/implement retries after setup failure without a second BRFX Work Item", a
 });
 
 test("/audit uses audit prompt and remains read-only after transition", async () => {
+	assert.match(await readFile(new URL("../docs/prompts/audit.md", import.meta.url), "utf8"), /no files were changed|no files changed/i);
 	const h = makePi(); await loadExtension(h.pi, "audit"); await h.commands.audit.handler("inspect", h.ctx());
 	assert.equal(h.executions.at(-1).args[2], "audit"); assert.equal(h.messages.length, 1);
 	assert.equal((await h.handlers.tool_call({ toolName: "write", input: {} })).block, true);
@@ -205,4 +206,57 @@ test("BRFX, Sextant, and transition failures remain fail-closed", async () => {
 test("Sextant config discovery and shell policy remain project-neutral", async () => {
 	assert.equal(await discoverSextantConfig("/home/x24/projects/tiger_radio"), "/home/x24/projects/tiger_radio/config/architecture.yml");
 	assert.equal(isMutatingBash("git status --short"), false); assert.equal(isMutatingBash("echo x > file"), true);
+});
+
+test("Concept selection is conservative, normalized, capped, and records field reasons", () => {
+	const inventory = { concepts: [
+		{ id: "zeta", title: "Zeta" },
+		{ id: "release", title: "Release" },
+		{ id: "editor_intent", title: "Editor intent" },
+		{ id: "pre_release", title: "Not a match" },
+		{ id: "workspace", title: "Workspace" },
+	] };
+	assert.deepEqual(selectDirectConcepts("RELEASE, editor-intent; workspace", inventory), [
+		{ id: "editor_intent", title: "Editor intent", score: 0, match: { sourceField: "id", reason: "whole-token Concept ID match: editor_intent" } },
+		{ id: "release", title: "Release", score: 0, match: { sourceField: "id", reason: "whole-token Concept ID match: release" } },
+		{ id: "workspace", title: "Workspace", score: 0, match: { sourceField: "id", reason: "whole-token Concept ID match: workspace" } },
+	]);
+	assert.equal(selectDirectConcepts("prelease", inventory).some((match) => match.id === "release"), false);
+	assert.equal(selectDirectConcepts("ZETA", inventory)[0].match.sourceField, "id");
+	assert.equal(selectDirectConcepts("nothing semantic", inventory).length, 0);
+	assert.equal(selectDirectConcepts("release workspace editor intent zeta", inventory, 2).length, 2);
+});
+
+test("governed transition carries assembled Sextant prompt plus harness orientation", async () => {
+	const messages = [];
+	await transitionToGovernedTurn("assembled prompt", { workflowKind: "audit", promptId: "audit", orientationProjection: "Architectural orientation\n- release", mutationPolicy: "audit-read-only" }, { sendUserMessage: async (prompt) => messages.push(prompt) }, () => {}, () => {});
+	assert.match(messages[0], /^assembled prompt/);
+	assert.match(messages[0], /Harness-owned architectural orientation/);
+});
+
+test("targeted orientation only explains direct matches and projects bounded evidence", async () => {
+	const calls = [];
+	const runner = { run: async (_command, args) => {
+		calls.push(args);
+		if (args[0] === "explain" && args[1] === "concept") return result(JSON.stringify({ target: { kind: "concept", id: args[2] }, identity: { title: "Release" }, summary: { text: "Immutable artifact" }, realization: { mappings: [{ kind: "path", value: "src/release/**" }], files: [{ path: "src/release/index.ts" }] }, relationships: { outgoing: [], incoming: [] }, architectures: [{ id: "publishing" }] }));
+		return result(JSON.stringify({ concepts: [{ id: "release", title: "Release", summary: "Immutable artifact" }, { id: "unmatched", title: "Other" }], architectures: [{ id: "publishing", direct_concepts: ["release"], transitive_concepts: [] }] }));
+	}};
+	const states = [], evidence = [];
+	const state = await orientWithSextant("/repo", runner, { workflowKind: "implement", intent: "please inspect release", intentFingerprint: "fp", workItemId: "WRK-1", mutationPolicy: "work-closed" }, (next) => states.push(next), (entry) => evidence.push(entry));
+	assert.equal(calls.filter((args) => args[1] === "concept").length, 1);
+	assert.deepEqual(state.directConceptIds, ["release"]);
+	assert.deepEqual(state.containingArchitectureIds, ["publishing"]);
+	assert.match(state.orientationProjection, /src\/release/);
+	assert.equal(evidence[0].orientation.targetedConcepts.length, 1);
+	assert.equal(state.orientationTruncated, false);
+});
+
+test("orientation projection has a deterministic byte bound and records truncation", () => {
+	const concept = { id: "release", title: "Release", match: { reason: "test" }, responsibility: "x".repeat(200), architectures: [], realization: ["src/".repeat(100)], relationships: [], documents: [] };
+	const first = buildOrientationProjection("exact intent", [concept], [], 256);
+	const second = buildOrientationProjection("exact intent", [concept], [], 256);
+	assert.equal(first.truncated, true);
+	assert.equal(first.text, second.text);
+	assert.ok(Buffer.byteLength(first.text) <= 256);
+	assert.match(first.text, /truncated deterministically/);
 });

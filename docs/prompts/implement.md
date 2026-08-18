@@ -10,3 +10,9 @@ The following seed is authoritative task input. Preserve its intent and follow r
 ## Seed
 
 {{seed}}
+
+## Architectural orientation
+
+The harness supplies a bounded architectural orientation selected deterministically from the exact seed intent. Use that orientation to guide focused source exploration and inspect its realization evidence and ownership boundaries. Request additional read-only Sextant explanation only when the supplied evidence is insufficient. Never invent Concept or architecture IDs, and do not repeat deterministic Concept discovery already performed by the harness.
+
+Preserve the repository's architecture and policy constraints while implementing the seed. Do not create or modify an ADR without explicit human approval.

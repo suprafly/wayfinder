@@ -13,6 +13,10 @@ export const MUTATION_POLICIES = {
 	AMEND: "amend-closed",
 };
 
+export const DIRECT_CONCEPT_CAP = 3;
+export const RELATED_CONCEPT_CAP = 2;
+export const ORIENTATION_PROJECTION_MAX_BYTES = 12000;
+
 export function workItemAssociation(state) {
 	if (!state?.workItemId || !state.seedPath) return undefined;
 	return {
@@ -100,6 +104,129 @@ const parseJson = (result, label) => {
 	try { return JSON.parse(result.stdout); } catch { throw new ControlPlaneError(`${label} returned non-JSON output: ${output(result)}`); }
 };
 
+function normalizeWords(value) {
+	return String(value ?? "")
+		.toLowerCase()
+		.normalize("NFKC")
+		.replace(/[^\p{L}\p{N}]+/gu, " ")
+		.trim()
+		.split(/\s+/)
+		.filter(Boolean);
+}
+
+function containsWholePhrase(intentWords, phraseWords) {
+	if (phraseWords.length === 0 || phraseWords.length > intentWords.length) return false;
+	for (let index = 0; index <= intentWords.length - phraseWords.length; index += 1) {
+		if (phraseWords.every((word, offset) => word === intentWords[index + offset])) return true;
+	}
+	return false;
+}
+
+export function selectDirectConcepts(intent, inventory, cap = DIRECT_CONCEPT_CAP) {
+	const intentWords = normalizeWords(intent);
+	const candidates = [];
+	for (const concept of inventory?.concepts ?? []) {
+		if (!concept || typeof concept.id !== "string") continue;
+		const idWords = normalizeWords(concept.id);
+		const titleWords = normalizeWords(concept.title);
+		const idMatch = containsWholePhrase(intentWords, idWords);
+		const titleMatch = containsWholePhrase(intentWords, titleWords);
+		if (!idMatch && !titleMatch) continue;
+		const sourceField = idMatch ? "id" : "title";
+		candidates.push({
+			id: concept.id,
+			title: typeof concept.title === "string" ? concept.title : concept.id,
+			score: idMatch ? 0 : 1,
+			match: { sourceField, reason: idMatch ? `whole-token Concept ID match: ${concept.id}` : `whole-token Concept title match: ${concept.title}` },
+		});
+	}
+	candidates.sort((left, right) => left.score - right.score || left.id.localeCompare(right.id));
+	return candidates.slice(0, cap);
+}
+
+function conceptFromInventory(inventory, id) {
+	return (inventory?.concepts ?? []).find((concept) => concept?.id === id);
+}
+
+function architectureMembership(inventory, conceptId) {
+	return (inventory?.architectures ?? [])
+		.filter((architecture) => [...(architecture.direct_concepts ?? []), ...(architecture.transitive_concepts ?? [])].includes(conceptId))
+		.sort((left, right) => String(left.id).localeCompare(String(right.id)));
+}
+
+function collectRelatedConceptIds(inventory, selected, explanations, cap = RELATED_CONCEPT_CAP) {
+	const selectedIds = new Set(selected.map((concept) => concept.id));
+	const candidates = new Map();
+	const add = (id, reason) => {
+		if (typeof id !== "string" || selectedIds.has(id) || !conceptFromInventory(inventory, id) || candidates.has(id)) return;
+		candidates.set(id, reason);
+	};
+	for (const explanation of explanations) {
+		for (const direction of ["outgoing", "incoming"]) {
+			for (const relationship of explanation.relationships?.[direction] ?? []) {
+				for (const key of ["id", "concept_id", "conceptId", "target", "source"]) {
+					const value = relationship?.[key];
+					if (typeof value === "string") add(value, `explicit ${direction} Sextant relationship from ${explanation.id}`);
+					if (value && typeof value === "object" && typeof value.id === "string") add(value.id, `explicit ${direction} Sextant relationship from ${explanation.id}`);
+				}
+			}
+		}
+		const architectures = explanation.architectures?.length ? explanation.architectures : architectureMembership(inventory, explanation.id);
+		for (const architecture of architectures) {
+			const architectureId = architecture?.id;
+			const inventoryArchitecture = (inventory?.architectures ?? []).find((item) => item?.id === architectureId);
+			for (const id of [...(inventoryArchitecture?.direct_concepts ?? []), ...(inventoryArchitecture?.transitive_concepts ?? [])]) {
+				add(id, `Sextant architecture membership: ${architectureId}`);
+			}
+		}
+	}
+	return [...candidates.entries()].sort(([left], [right]) => left.localeCompare(right)).slice(0, cap).map(([id, reason]) => ({ id, reason }));
+}
+
+function projectConcept(concept, explanation) {
+	const identity = explanation?.identity ?? {};
+	const summary = explanation?.summary?.text ?? concept?.summary ?? "Not supplied by Sextant.";
+	const architectures = (explanation?.architectures ?? []).map((item) => item?.id).filter(Boolean);
+	const mappings = (explanation?.realization?.mappings ?? []).map((item) => item?.value).filter(Boolean);
+	const files = (explanation?.realization?.files ?? []).map((item) => item?.path).filter(Boolean);
+	return {
+		id: explanation?.target?.id ?? concept?.id,
+		title: identity.title ?? concept?.title ?? concept?.id,
+		responsibility: summary,
+		architectures: [...new Set(architectures)].sort(),
+		realization: [...new Set([...mappings, ...files])].sort(),
+		relationships: [
+			...(explanation?.relationships?.outgoing ?? []).map((item) => `outgoing ${item?.kind ?? "relationship"} ${item?.target ?? item?.id ?? item?.concept_id ?? "(unspecified)"}`),
+			...(explanation?.relationships?.incoming ?? []).map((item) => `incoming ${item?.kind ?? "relationship"} ${item?.source ?? item?.id ?? item?.concept_id ?? "(unspecified)"}`),
+		].sort(),
+		documents: (explanation?.documents ?? []).map((item) => item?.path).filter(Boolean).sort(),
+	};
+}
+
+function boundedProjection(value, maxBytes = ORIENTATION_PROJECTION_MAX_BYTES) {
+	const full = value.join("\n");
+	const bytes = Buffer.from(full, "utf8");
+	if (bytes.byteLength <= maxBytes) return { text: full, truncated: false };
+	const marker = "\n[orientation projection truncated deterministically]";
+	const text = new TextDecoder().decode(bytes.subarray(0, Math.max(0, maxBytes - Buffer.byteLength(marker)))) + marker;
+	return { text, truncated: true };
+}
+
+export function buildOrientationProjection(intent, direct, related, maxBytes = ORIENTATION_PROJECTION_MAX_BYTES) {
+	const lines = ["Architectural orientation", `Exact human intent: ${intent}`, "", "Directly matched Concepts:"];
+	if (direct.length === 0) lines.push("- none (zero direct lexical matches is valid)");
+	for (const concept of direct) {
+		lines.push(`- ${concept.id} (${concept.title})`, `  match: ${concept.match.reason}`, `  responsibility: ${concept.responsibility || "Not supplied by Sextant."}`, `  containing architecture: ${concept.architectures.length ? concept.architectures.join(", ") : "none supplied"}`, "  realization:", ...(concept.realization.length ? concept.realization.map((path) => `    - ${path}`) : ["    - none supplied"]));
+		for (const relationship of concept.relationships) lines.push(`  relationship: ${relationship}`);
+		for (const document of concept.documents) lines.push(`  document: ${document}`);
+	}
+	lines.push("", "Related Concepts:");
+	if (related.length === 0) lines.push("- none");
+	for (const concept of related) lines.push(`- ${concept.id} (${concept.title})`, `  reason: ${concept.reason}`, `  responsibility: ${concept.responsibility || "Not supplied by Sextant."}`);
+	lines.push("", "Guidance:", "Use these ownership boundaries and realization paths to guide focused source exploration.", "Do not invent additional Concept or architecture IDs. Request additional Sextant explanation only if supplied evidence is insufficient.");
+	return boundedProjection(lines, maxBytes);
+}
+
 function recoverWorkItem(value, cwd) {
 	const change = (value.applied_changes ?? []).find((item) => typeof item.path === "string" && /^docs\/work\/WRK-[^/]+\/seed\.md$/.test(item.path));
 	if (!change) throw new ControlPlaneError("BRFX output did not identify a canonical Work Item seed");
@@ -170,13 +297,53 @@ export async function restoreWork(active, kind, promptId) {
 }
 
 export async function orientWithSextant(cwd, runner, state, onState, onEvidence) {
+	if (state.orientationState === "succeeded" && state.orientationIntentFingerprint === state.intentFingerprint && state.orientationProjection) {
+		return state;
+	}
 	const config = await discoverSextantConfig(cwd);
 	const args = ["explain", "--root", cwd, ...(config ? ["--config", config] : []), "--format", "json"];
 	const result = await runner.run("sextant", args, cwd);
-	parseJson(result, "Sextant architectural orientation");
-	const next = { ...state, orientationState: "succeeded", sextantConfig: config };
+	const inventory = parseJson(result, "Sextant architectural orientation");
+	const directMatches = selectDirectConcepts(state.intent, inventory);
+	const explanations = [];
+	for (const match of directMatches) {
+		const conceptArgs = ["explain", "concept", match.id, "--root", cwd, ...(config ? ["--config", config] : []), "--format", "json"];
+		const conceptResult = await runner.run("sextant", conceptArgs, cwd);
+		const explanation = parseJson(conceptResult, `Sextant Concept explanation ${match.id}`);
+		explanations.push({ id: match.id, result: conceptResult, ...explanation });
+	}
+	const direct = directMatches.map((match, index) => {
+		const projected = projectConcept(conceptFromInventory(inventory, match.id), explanations[index]);
+		if (projected.architectures.length === 0) projected.architectures = architectureMembership(inventory, match.id).map((architecture) => architecture.id);
+		return { ...projected, match: match.match, score: match.score };
+	});
+	const relatedMatches = collectRelatedConceptIds(inventory, directMatches, explanations);
+	const related = relatedMatches.map((match) => ({ ...projectConcept(conceptFromInventory(inventory, match.id), {}), reason: match.reason }));
+	const projection = buildOrientationProjection(state.intent, direct, related);
+	const next = {
+		...state,
+		orientationState: "succeeded",
+		orientationIntentFingerprint: state.intentFingerprint,
+		sextantConfig: config,
+		orientationInventory: inventory,
+		directConceptIds: direct.map((concept) => concept.id),
+		conceptMatchReasons: Object.fromEntries(direct.map((concept) => [concept.id, { ...concept.match, score: concept.score }])),
+		relatedConceptIds: related.map((concept) => concept.id),
+		relatedConceptReasons: Object.fromEntries(related.map((concept) => [concept.id, concept.reason])),
+		containingArchitectureIds: [...new Set(direct.flatMap((concept) => concept.architectures))].sort(),
+		orientationProjection: projection.text,
+		orientationTruncated: projection.truncated,
+	};
 	onState(next);
-	onEvidence({ commandKind: state.workflowKind, workItemId: state.workItemId, orientation: { command: ["sextant", ...args], result }, mutationPolicy: state.mutationPolicy });
+	onEvidence({ commandKind: state.workflowKind, workItemId: state.workItemId, orientation: {
+		command: ["sextant", ...args], result,
+		inventory,
+		selectedDirectConcepts: direct.map((concept) => ({ id: concept.id, match: concept.match, score: concept.score })),
+		relatedConcepts: related.map((concept) => ({ id: concept.id, reason: concept.reason })),
+		targetedConcepts: explanations.map(({ id, result: targetedResult, ...json }) => ({ id, command: ["sextant", "explain", "concept", id, "--root", cwd, ...(config ? ["--config", config] : []), "--format", "json"], result: targetedResult, json })),
+		projection: projection.text,
+		truncated: projection.truncated,
+	}, mutationPolicy: state.mutationPolicy });
 	return next;
 }
 
@@ -194,7 +361,10 @@ export async function assemblePrompt(promptId, cwd, runner, state, onState, onEv
 }
 
 export async function transitionToGovernedTurn(prompt, state, transitioner, onState, onEvidence) {
-	await transitioner.sendUserMessage(prompt, { deliverAs: "followUp", expandPromptTemplates: false });
+	const governedPrompt = state.orientationProjection
+		? `${prompt}\n\n---\n\nHarness-owned architectural orientation\n\n${state.orientationProjection}`
+		: prompt;
+	await transitioner.sendUserMessage(governedPrompt, { deliverAs: "followUp", expandPromptTemplates: false });
 	const next = { ...state, status: "completed", transitionState: "succeeded", mutationPolicy: state.workflowKind === "implement" ? MUTATION_POLICIES.IMPLEMENT : state.mutationPolicy };
 	onState(next);
 	onEvidence({ commandKind: state.workflowKind, workItemId: state.workItemId, promptId: state.promptId, transition: "succeeded", mutationPolicy: next.mutationPolicy });
