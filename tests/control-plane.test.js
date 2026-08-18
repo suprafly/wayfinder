@@ -55,20 +55,39 @@ test("detects common shell writes conservatively", () => {
 	assert.equal(isMutatingBash("echo hi > file.txt"), true); assert.equal(isMutatingBash("git status --short"), false); assert.equal(isMutatingBash("sed -i 's/a/b/' file"), true); assert.equal(isMutatingBash("find src -type f"), false);
 });
 test("registers /implement and enforces the Pi mutation gate", async () => {
-	const handlers = {}, commands = {};
+	const handlers = {}, commands = {}, executions = [];
 	const pi = {
 		on: (name, handler) => { handlers[name] = handler; },
 		registerCommand: (name, options) => { commands[name] = options; },
 		appendEntry: () => {},
 		sendUserMessage: async () => {},
+		exec: async (command, args, options) => {
+			executions.push({ command, args, options });
+			return command === "brfx" ? result(brfxOutput()) : command === "sextant" && args[0] === "explain" ? result("{}") : result("assembled prompt");
+		},
 	};
 	const extension = await import("../extensions/brfx-sextant-control-plane.js");
 	extension.default(pi);
 	const blocked = await handlers.tool_call({ toolName: "write", input: {} });
 	assert.equal(blocked.block, true);
 	await commands.implement.handler("bounded", {
-		cwd: "/repo", exec: async (command, args) => command === "brfx" ? result(brfxOutput()) : command === "sextant" && args[0] === "explain" ? result("{}") : result("assembled prompt"),
-		ui: { notify: () => {} }, appendEntry: () => {},
+		cwd: "/repo", signal: undefined, ui: { notify: () => {} }, appendEntry: () => {},
 	});
+	assert.deepEqual(executions.map((x) => x.command), ["brfx", "sextant", "sextant"]);
+	assert.ok(executions.every((x) => x.options.cwd === "/repo"));
 	assert.equal(await handlers.tool_call({ toolName: "write", input: {} }), undefined);
+});
+test("keeps the gate closed when Pi process execution returns non-zero", async () => {
+	const handlers = {}, commands = {}, notices = [];
+	const pi = {
+		on: (name, handler) => { handlers[name] = handler; },
+		registerCommand: (name, options) => { commands[name] = options; },
+		appendEntry: () => {}, sendUserMessage: async () => {},
+		exec: async () => result("BRFX failed", 7, "permission denied"),
+	};
+	const extension = await import("../extensions/brfx-sextant-control-plane.js?failure");
+	extension.default(pi);
+	await commands.implement.handler("bounded", { cwd: "/repo", signal: undefined, ui: { notify: (message) => notices.push(message) } });
+	assert.match(notices[0], /mutation gate remains closed/);
+	assert.equal((await handlers.tool_call({ toolName: "write", input: {} })).block, true);
 });

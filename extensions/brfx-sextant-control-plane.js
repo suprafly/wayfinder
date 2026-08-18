@@ -12,7 +12,7 @@ export default function (pi) {
 		handler: async (intent, ctx) => {
 			mutationGate = "closed";
 			try {
-				await runImplementation(intent, ctx.cwd, { run: (command, args, cwd) => ctx.exec(command, args, { cwd }) }, { sendUserMessage: (prompt, options) => pi.sendUserMessage(prompt, options) }, (evidence) => pi.appendEntry("brfx-sextant-control-plane", evidence));
+				await runImplementation(intent, ctx.cwd, { run: (command, args, cwd) => pi.exec(command, args, { cwd, signal: ctx.signal }) }, { sendUserMessage: (prompt, options) => pi.sendUserMessage(prompt, options) }, (evidence) => pi.appendEntry("brfx-sextant-control-plane", evidence));
 				mutationGate = "open";
 				ctx.ui.notify("BRFX Work Item and Sextant governing prompt ready; mutation gate open.", "info");
 			} catch (error) {
