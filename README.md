@@ -54,6 +54,12 @@ Before the transition, Pi's `tool_call` hook blocks `write`, `edit`, and common 
 
 Evidence is persisted as a non-model custom session entry, without storing the assembled prompt body: exact intent and fingerprint, repository inventory, direct/related Concept selection and reasons, targeted Concept command/results, architecture membership, bounded projection and truncation state, Work Item ID, canonical seed path, prompt/transition state, gate state, and failures. Compatible successful orientation is reused on retry/restoration; a different exact intent cannot reuse stale orientation.
 
+## Governed-workflow timing
+
+Wayfinder records wall-clock timing for `/implement`, `/audit`, and `/amend` when it reaches its governed boundary. It records `started_at`, `completed_at` or `failed_at`, `elapsed_ms`, workflow kind, Work Item ID when available, and deterministic phase durations for work, Sextant orientation, prompt assembly, governed model turn, and total. Setup-only `/work` and `/assemble` remain unchanged and are not timed by default.
+
+While a governed run is active, Pi's supported footer status API shows a compact status such as `Wayfinder · implement · 38s`, refreshed at most once per second. When Pi emits `agent_settled`, Wayfinder records the final duration and shows a concise result such as `Wayfinder · implement · 1m 13s`; setup failures include the elapsed failure duration. Active timing resumes from its persisted start timestamp after session restoration, completed timing remains in the completed Work Item state, and session shutdown clears the live timer without changing workflow state. Timing uses harness lifecycle timestamps only; it does not inspect model text or add per-tool UI noise.
+
 ## Manual Tiger Radio integration
 
 After installing this generic package, in a Tiger Radio checkout:

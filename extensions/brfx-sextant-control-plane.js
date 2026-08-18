@@ -1,5 +1,6 @@
 import {
 	ControlPlaneError,
+	TIMED_WORKFLOW_KINDS,
 	MUTATION_POLICIES,
 	assemblePrompt,
 	establishWork,
@@ -11,12 +12,63 @@ import {
 	restoreControlPlaneState,
 	restoreWork,
 	transitionToGovernedTurn,
+	createWorkflowTiming,
+	updateWorkflowPhase,
+	finishWorkflowTiming,
+	elapsedForTiming,
+	formatElapsed,
 } from "../src/control-plane.js";
 
 export default function (pi) {
 	let activeWorkflow;
 	let lastCompletedWorkItem;
 	let mutationPolicy = MUTATION_POLICIES.WORK;
+	let timingRuntime;
+
+	const clearTimingTimer = () => {
+		if (timingRuntime?.timer) clearInterval(timingRuntime.timer);
+		if (timingRuntime?.ctx?.ui?.setStatus) timingRuntime.ctx.ui.setStatus("wayfinder-timing", undefined);
+		if (timingRuntime) timingRuntime.timer = undefined;
+	};
+	const renderTimingStatus = () => {
+		if (!timingRuntime?.ctx?.ui?.setStatus || !timingRuntime.timing) return;
+		timingRuntime.ctx.ui.setStatus("wayfinder-timing", `Wayfinder · ${timingRuntime.kind} · ${formatElapsed(elapsedForTiming(timingRuntime.timing))}`);
+	};
+	const startTiming = (kind, ctx, existingTiming) => {
+		if (!TIMED_WORKFLOW_KINDS.has(kind)) return undefined;
+		clearTimingTimer();
+		const timing = existingTiming ?? createWorkflowTiming(kind);
+		timingRuntime = { kind, ctx, timing, state: undefined, governed: false };
+		renderTimingStatus();
+		if (ctx.ui?.setStatus) timingRuntime.timer = setInterval(renderTimingStatus, 1000);
+		return timingRuntime;
+	};
+	const persistTimedState = (runtime, state) => {
+		if (!runtime) return state;
+		runtime.state = state;
+		runtime.timing = state.timing ?? runtime.timing;
+		return state;
+	};
+	const updatePhase = (runtime, state, phase, action) => {
+		if (!runtime) return state;
+		const next = { ...state, timing: updateWorkflowPhase(state.timing ?? runtime.timing, phase, action) };
+		persistTimedState(runtime, next);
+		persistState(next);
+		return next;
+	};
+	const finishTiming = (runtime, status, reason, notify = true) => {
+		if (!runtime?.timing) return;
+		clearTimingTimer();
+		const timing = finishWorkflowTiming(runtime.timing, status);
+		runtime.timing = timing;
+		if (runtime.state) {
+			const state = { ...runtime.state, timing };
+			runtime.state = state;
+			persistState(state);
+		}
+		if (notify && runtime.ctx?.ui?.notify) runtime.ctx.ui.notify(`Wayfinder · ${runtime.kind} · ${formatElapsed(timing.elapsed_ms)}${status === "failed" ? " · failed" : ""}`, status === "failed" ? "error" : "info");
+		if (timingRuntime === runtime) timingRuntime = undefined;
+	};
 
 	const persistState = (state) => {
 		if (state.status === "completed") {
@@ -36,6 +88,10 @@ export default function (pi) {
 
 	pi.on("session_start", async (_event, ctx) => {
 		({ activeWorkflow, lastCompletedWorkItem } = restoreControlPlaneState(ctx.sessionManager.getEntries()));
+		if (activeWorkflow?.timing?.status === "active" && TIMED_WORKFLOW_KINDS.has(activeWorkflow.workflowKind)) {
+			timingRuntime = startTiming(activeWorkflow.workflowKind, ctx, activeWorkflow.timing);
+			timingRuntime.state = activeWorkflow;
+		}
 		if (lastCompletedWorkItem) pi.appendEntry("brfx-sextant-control-plane", {
 			commandKind: "session_restore",
 			resolution: "completed-workflow",
@@ -45,33 +101,51 @@ export default function (pi) {
 		mutationPolicy = MUTATION_POLICIES.WORK;
 	});
 
+	pi.on("agent_start", async () => {
+		if (timingRuntime?.governed) renderTimingStatus();
+	});
+	pi.on("agent_settled", async () => {
+		if (timingRuntime?.governed) finishTiming(timingRuntime, "completed");
+	});
+	pi.on("session_shutdown", async () => {
+		clearTimingTimer();
+	});
+
 	pi.on("tool_call", async (event) => {
 		if (mutationPolicy === MUTATION_POLICIES.IMPLEMENT) return;
 		if (event.toolName === "write" || event.toolName === "edit") return { block: true, reason: `Mutation policy ${mutationPolicy} blocks repository writes.` };
 		if (event.toolName === "bash" && isMutatingBash(event.input.command)) return { block: true, reason: `Mutation policy ${mutationPolicy} blocks mutating shell commands.` };
 	});
 
-	async function establish(kind, intent, ctx) {
-		const state = await establishWork(intent, ctx.cwd, runner(ctx), activeWorkflow, persistState, recordEvidence, kind);
+	async function establish(kind, intent, ctx, runtime) {
+		const state = await establishWork(intent, ctx.cwd, runner(ctx), activeWorkflow, persistState, recordEvidence, kind, runtime?.timing);
+		persistTimedState(runtime, state);
 		mutationPolicy = state.mutationPolicy;
 		return state;
 	}
 
-	async function orientAssemble(kind, state, promptId, ctx) {
+	async function orientAssemble(kind, state, promptId, ctx, runtime) {
+		state = updatePhase(runtime, state, "sextant_orientation", "start");
 		state = await orientWithSextant(ctx.cwd, runner(ctx), state, persistState, recordEvidence);
+		state = updatePhase(runtime, state, "sextant_orientation", "end");
+		state = updatePhase(runtime, state, "prompt_assembly", "start");
 		const assembled = await assemblePrompt(promptId, ctx.cwd, runner(ctx), state, persistState, recordEvidence);
-		return { state: assembled.state, prompt: assembled.prompt };
+		state = updatePhase(runtime, assembled.state, "prompt_assembly", "end");
+		return { state, prompt: assembled.prompt };
 	}
 
-	async function governed(kind, state, promptId, ctx) {
-		const assembled = await orientAssemble(kind, state, promptId, ctx);
+	async function governed(kind, state, promptId, ctx, runtime) {
+		const assembled = await orientAssemble(kind, state, promptId, ctx, runtime);
+		state = updatePhase(runtime, assembled.state, "governed_model_turn", "start");
 		state = await transitionToGovernedTurn(assembled.prompt, assembled.state, { sendUserMessage: (prompt, options) => pi.sendUserMessage(prompt, options) }, persistState, recordEvidence);
+		if (runtime) { runtime.state = state; runtime.timing = state.timing; runtime.governed = true; }
 		mutationPolicy = state.mutationPolicy;
 		return state;
 	}
 
 	async function handle(kind, intent, ctx) {
 		mutationPolicy = MUTATION_POLICIES.WORK;
+		const runtime = startTiming(kind, ctx, activeWorkflow?.workflowKind === kind && activeWorkflow.timing?.status === "active" ? activeWorkflow.timing : undefined);
 		try {
 			if (kind === "amend") {
 				let resolution;
@@ -100,7 +174,11 @@ export default function (pi) {
 				throw new ControlPlaneError("The associated Work Item was resolved successfully, but the installed BRFX CLI does not expose a supported amendment operation. No amendment was recorded and mutation remains closed.");
 			}
 			if (kind === "work") {
-				const state = await establish(kind, intent, ctx);
+				const state = await establish(kind, intent, ctx, runtime);
+				if (runtime) {
+					updatePhase(runtime, state, "work", "end");
+					finishTiming(runtime, "completed");
+				}
 				ctx.ui.notify(`Work Item ${state.workItemId} ready at ${state.seedPath}`, "info");
 				return;
 			}
@@ -116,14 +194,17 @@ export default function (pi) {
 				ctx.ui.notify(`Sextant prompt ${promptId} assembled for Work Item ${state.workItemId}.`, "info");
 				return;
 			}
-			const state = await establish(kind, intent, ctx);
-			const completed = await governed(kind, state, kind, ctx);
+			const state = await establish(kind, intent, ctx, runtime);
+			if (runtime) updatePhase(runtime, state, "work", "end");
+			const completed = await governed(kind, state, kind, ctx, runtime);
 			mutationPolicy = completed.mutationPolicy;
 			ctx.ui.notify(`Governed ${kind} workflow ready for Work Item ${completed.workItemId}.`, "info");
 		} catch (error) {
+			if (runtime) finishTiming(runtime, "failed", error instanceof Error ? error.message : String(error), false);
 			mutationPolicy = MUTATION_POLICIES.WORK;
-			recordEvidence({ commandKind: kind, failure: error instanceof Error ? error.message : String(error), mutationPolicy });
-			ctx.ui.notify(`${kind} setup failed; mutation remains closed: ${error instanceof ControlPlaneError ? error.message : String(error)}`, "error");
+			recordEvidence({ commandKind: kind, failure: error instanceof Error ? error.message : String(error), timing: runtime?.timing, mutationPolicy });
+			const duration = runtime?.timing ? ` · Wayfinder · ${kind} · ${formatElapsed(runtime.timing.elapsed_ms)} · failed` : "";
+			ctx.ui.notify(`${kind} setup failed; mutation remains closed: ${error instanceof ControlPlaneError ? error.message : String(error)}${duration}`, "error");
 		}
 	}
 

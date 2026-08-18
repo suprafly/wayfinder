@@ -16,6 +16,56 @@ export const MUTATION_POLICIES = {
 export const DIRECT_CONCEPT_CAP = 3;
 export const RELATED_CONCEPT_CAP = 2;
 export const ORIENTATION_PROJECTION_MAX_BYTES = 12000;
+export const TIMED_WORKFLOW_KINDS = new Set(["implement", "audit", "amend"]);
+
+export function createWorkflowTiming(workflowKind, startedAtMs = Date.now()) {
+	const startedAt = new Date(startedAtMs).toISOString();
+	return {
+		workflowKind,
+		status: "active",
+		started_at: startedAt,
+		phases: { total: { started_at: startedAt } },
+	};
+}
+
+export function updateWorkflowPhase(timing, phase, action, nowMs = Date.now()) {
+	if (!timing) return timing;
+	const phases = { ...(timing.phases ?? {}) };
+	const current = { ...(phases[phase] ?? {}) };
+	if (action === "start" && !current.started_at) {
+		current.started_at = new Date(nowMs).toISOString();
+	}
+	if (action === "end" && current.started_at && !current.completed_at) {
+		current.completed_at = new Date(nowMs).toISOString();
+		current.elapsed_ms = Math.max(0, nowMs - Date.parse(current.started_at));
+	}
+	phases[phase] = current;
+	return { ...timing, phases };
+}
+
+export function finishWorkflowTiming(timing, status = "completed", nowMs = Date.now()) {
+	if (!timing) return timing;
+	const finished = updateWorkflowPhase(timing, "total", "end", nowMs);
+	const completedAt = new Date(nowMs).toISOString();
+	const total = finished.phases.total;
+	const result = { ...finished, status, elapsed_ms: total.elapsed_ms };
+	if (status === "failed") result.failed_at = completedAt;
+	else result.completed_at = completedAt;
+	return result;
+}
+
+export function formatElapsed(ms) {
+	const seconds = Math.max(0, Math.floor(Number(ms ?? 0) / 1000));
+	if (seconds < 60) return `${seconds}s`;
+	return `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
+}
+
+export function elapsedForTiming(timing, nowMs = Date.now()) {
+	if (!timing) return 0;
+	if (typeof timing.elapsed_ms === "number") return timing.elapsed_ms;
+	const started = Date.parse(timing.started_at);
+	return Number.isFinite(started) ? Math.max(0, nowMs - started) : 0;
+}
 
 export function workItemAssociation(state) {
 	if (!state?.workItemId || !state.seedPath) return undefined;
@@ -248,11 +298,12 @@ function ensureWorkflowCompatibility(active, kind, intent) {
 	}
 }
 
-export async function establishWork(intent, cwd, runner, active, onState, onEvidence, workflowKind = "work") {
+export async function establishWork(intent, cwd, runner, active, onState, onEvidence, workflowKind = "work", timing) {
 	if (intent.trim().length === 0) throw new ControlPlaneError(`/${workflowKind} requires human intent`);
 	ensureWorkflowCompatibility(active, workflowKind, intent);
 	if (active && active.status === "unresolved" && sameIntent(active, intent)) {
-		const reused = { ...active, workflowKind, mutationPolicy: MUTATION_POLICIES[workflowKind.toUpperCase()] ?? MUTATION_POLICIES.WORK, retryDecision: "reused" };
+		const reusableTiming = active.workflowKind === workflowKind && active.timing?.status === "active" ? active.timing : timing;
+		const reused = { ...active, workflowKind, timing: reusableTiming, mutationPolicy: MUTATION_POLICIES[workflowKind.toUpperCase()] ?? MUTATION_POLICIES.WORK, retryDecision: "reused" };
 		onState(reused);
 		onEvidence({ commandKind: workflowKind, intent, intentFingerprint: reused.intentFingerprint, workItemId: reused.workItemId, seedPath: reused.seedPath, retryDecision: "reused", mutationPolicy: reused.mutationPolicy });
 		return reused;
@@ -276,6 +327,7 @@ export async function establishWork(intent, cwd, runner, active, onState, onEvid
 			orientationState: "pending",
 			assemblyState: "pending",
 			transitionState: "pending",
+			timing,
 			mutationPolicy: MUTATION_POLICIES[workflowKind.toUpperCase()] ?? MUTATION_POLICIES.WORK,
 			retryDecision: "created",
 		};

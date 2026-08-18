@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
-import { buildOrientationProjection, discoverLatestWorkItem, discoverSextantConfig, isMutatingBash, orientWithSextant, resolveAmendWorkItem, restoreControlPlaneState, selectDirectConcepts, transitionToGovernedTurn } from "../src/control-plane.js";
+import { buildOrientationProjection, createWorkflowTiming, discoverLatestWorkItem, discoverSextantConfig, elapsedForTiming, finishWorkflowTiming, formatElapsed, isMutatingBash, orientWithSextant, resolveAmendWorkItem, restoreControlPlaneState, selectDirectConcepts, transitionToGovernedTurn, updateWorkflowPhase } from "../src/control-plane.js";
 
 const result = (stdout, code = 0, stderr = "") => ({ stdout, stderr, code });
 const brfxOutput = (id = "WRK-01TEST--bounded") => JSON.stringify({ applied_changes: [{ path: `docs/work/${id}/seed.md`, operation: "create_file" }] });
 
 function makePi(options = {}) {
-	const handlers = {}, commands = {}, entries = [], executions = [], notices = [], seedContents = [];
+	const handlers = {}, commands = {}, entries = [], executions = [], notices = [], statuses = [], seedContents = [];
 	const pi = {
 		on: (name, handler) => { handlers[name] = handler; },
 		registerCommand: (name, command) => { commands[name] = command; },
@@ -23,7 +23,7 @@ function makePi(options = {}) {
 			return result(`assembled ${args[2]}`);
 		},
 	};
-	return { pi, handlers, commands, entries, executions, notices, seedContents, messages: pi.messages, ctx: (cwd = "/repo") => ({ cwd, signal: undefined, ui: { notify: (message) => notices.push(message) } }) };
+	return { pi, handlers, commands, entries, executions, notices, statuses, seedContents, messages: pi.messages, ctx: (cwd = "/repo") => ({ cwd, signal: undefined, ui: { notify: (message) => notices.push(message), ...(options.status ? { setStatus: (_key, value) => statuses.push(value) } : {}) } }) };
 }
 
 async function loadExtension(pi, suffix) {
@@ -120,7 +120,7 @@ test("audit restoration preserves workflow kind", async () => {
 test("/amend fails clearly because the installed BRFX CLI has no amendment operation", async () => {
 	const empty = makePi(); await loadExtension(empty.pi, "amend-empty"); await empty.commands.amend.handler("change", empty.ctx());
 	assert.match(empty.notices[0], /no active or completed Work Item is available/); assert.equal(empty.executions.length, 0);
-	assert.equal(empty.entries.at(-2).data.resolution, "none");
+	assert.equal(empty.entries.at(-2).data.resolution, "none", JSON.stringify(empty.entries));
 	const h = makePi(); await loadExtension(h.pi, "amend-gap"); await h.commands.work.handler("original", h.ctx()); await h.commands.amend.handler("change", h.ctx());
 	assert.match(h.notices.at(-1), /associated Work Item was resolved successfully/); assert.equal(h.executions.filter((x) => x.command === "brfx").length, 1);
 });
@@ -259,4 +259,44 @@ test("orientation projection has a deterministic byte bound and records truncati
 	assert.equal(first.text, second.text);
 	assert.ok(Buffer.byteLength(first.text) <= 256);
 	assert.match(first.text, /truncated deterministically/);
+});
+
+test("workflow timing has deterministic start, phase, completion, failure, and formatting behavior", () => {
+	let timing = createWorkflowTiming("implement", 1_000);
+	assert.equal(timing.started_at, "1970-01-01T00:00:01.000Z");
+	timing = updateWorkflowPhase(timing, "work", "start", 1_100);
+	timing = updateWorkflowPhase(timing, "work", "end", 2_600);
+	assert.equal(timing.phases.work.elapsed_ms, 1_500);
+	assert.equal(elapsedForTiming(timing, 4_000), 3_000);
+	const completed = finishWorkflowTiming(timing, "completed", 5_000);
+	assert.equal(completed.elapsed_ms, 4_000);
+	assert.equal(completed.completed_at, "1970-01-01T00:00:05.000Z");
+	const failed = finishWorkflowTiming(createWorkflowTiming("audit", 10_000), "failed", 12_000);
+	assert.equal(failed.elapsed_ms, 2_000);
+	assert.equal(failed.failed_at, "1970-01-01T00:00:12.000Z");
+	assert.equal(formatElapsed(73_000), "1m 13s");
+});
+
+test("restored active timing continues from its original start and completed timing remains queryable", () => {
+	const active = { status: "unresolved", workflowKind: "implement", intent: "same", intentFingerprint: "fp", workItemId: "WRK-ACTIVE", seedPath: "/repo/seed.md", timing: createWorkflowTiming("implement", 1_000) };
+	const completed = { status: "completed", workflowKind: "audit", workItemId: "WRK-COMPLETE", seedPath: "/repo/audit.md", timing: finishWorkflowTiming(createWorkflowTiming("audit", 2_000), "completed", 4_000) };
+	const restored = restoreControlPlaneState([
+		{ type: "custom", customType: "brfx-sextant-control-plane-state", data: { activeWorkflow: active, lastCompletedWorkItem: completed } },
+	]);
+	assert.equal(restored.activeWorkflow.timing.started_at, active.timing.started_at);
+	assert.equal(restored.lastCompletedWorkItem.timing.elapsed_ms, 2_000);
+});
+
+test("governed timing status stops after agent_settled and sequential workflows are independent", async () => {
+	const h = makePi({ status: true }); await loadExtension(h.pi, "timing-live");
+	await h.commands.implement.handler("first", h.ctx());
+	assert.match(h.statuses.at(-1), /Wayfinder · implement · 0s/);
+	await h.handlers.agent_settled({}, h.ctx());
+	assert.equal(h.statuses.at(-1), undefined);
+	assert.match(h.notices.at(-1), /Wayfinder · implement ·/);
+	const firstTiming = h.entries.filter((entry) => entry.customType === "brfx-sextant-control-plane-state").at(-1).data.timing;
+	await h.commands.implement.handler("second", h.ctx());
+	const secondTiming = h.entries.filter((entry) => entry.customType === "brfx-sextant-control-plane-state").at(-1).data.timing;
+	assert.notEqual(secondTiming.started_at, firstTiming.started_at);
+	await h.handlers.agent_settled({}, h.ctx());
 });
