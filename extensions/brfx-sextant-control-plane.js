@@ -7,6 +7,7 @@ import {
 	orientWithSextant,
 	fingerprint,
 	resolveAmendWorkItem,
+	restoreControlPlaneState,
 	restoreWork,
 	transitionToGovernedTurn,
 } from "../src/control-plane.js";
@@ -33,21 +34,13 @@ export default function (pi) {
 	const runner = (ctx) => ({ run: (command, args, cwd) => pi.exec(command, args, { cwd, signal: ctx.signal }) });
 
 	pi.on("session_start", async (_event, ctx) => {
-		activeWorkflow = undefined;
-		lastCompletedWorkItem = undefined;
-		for (const entry of ctx.sessionManager.getEntries()) {
-			if (entry.type !== "custom" || entry.customType !== "brfx-sextant-control-plane-state") continue;
-			const data = entry.data;
-			if (Object.hasOwn(data, "activeWorkflow") || Object.hasOwn(data, "lastCompletedWorkItem")) {
-				activeWorkflow = data.activeWorkflow;
-				lastCompletedWorkItem = data.lastCompletedWorkItem;
-			} else if (data.status === "completed") {
-				lastCompletedWorkItem = data;
-				activeWorkflow = undefined;
-			} else {
-				activeWorkflow = data;
-			}
-		}
+		({ activeWorkflow, lastCompletedWorkItem } = restoreControlPlaneState(ctx.sessionManager.getEntries()));
+		if (lastCompletedWorkItem) pi.appendEntry("brfx-sextant-control-plane", {
+			commandKind: "session_restore",
+			resolution: "completed-workflow",
+			workItemId: lastCompletedWorkItem.workItemId,
+			seedPath: lastCompletedWorkItem.seedPath,
+		});
 		mutationPolicy = MUTATION_POLICIES.WORK;
 	});
 

@@ -25,6 +25,40 @@ export function workItemAssociation(state) {
 	};
 }
 
+function compareWorkItemIds(left, right) {
+	const leftId = String(left.workItemId);
+	const rightId = String(right.workItemId);
+	return leftId < rightId ? -1 : leftId > rightId ? 1 : 0;
+}
+
+export function restoreControlPlaneState(entries) {
+	let activeWorkflow;
+	let lastCompletedWorkItem;
+	for (const entry of entries ?? []) {
+		if (entry?.type !== "custom" || entry.customType !== "brfx-sextant-control-plane-state") continue;
+		const data = entry.data;
+		if (!data || typeof data !== "object") continue;
+		const hasEnvelope = Object.hasOwn(data, "activeWorkflow") || Object.hasOwn(data, "lastCompletedWorkItem");
+		if (hasEnvelope) {
+			activeWorkflow = data.activeWorkflow;
+			if (workItemAssociation(data.lastCompletedWorkItem) && (!lastCompletedWorkItem || compareWorkItemIds(data.lastCompletedWorkItem, lastCompletedWorkItem) >= 0)) {
+				lastCompletedWorkItem = data.lastCompletedWorkItem;
+			}
+			if (data.status === "completed" && workItemAssociation(data) && (!lastCompletedWorkItem || compareWorkItemIds(data, lastCompletedWorkItem) >= 0)) {
+				lastCompletedWorkItem = data;
+			}
+			continue;
+		}
+		if (data.status === "completed" || data.status === "complete") {
+			activeWorkflow = undefined;
+			if (workItemAssociation(data) && (!lastCompletedWorkItem || compareWorkItemIds(data, lastCompletedWorkItem) >= 0)) lastCompletedWorkItem = data;
+		} else {
+			activeWorkflow = data;
+		}
+	}
+	return { activeWorkflow, lastCompletedWorkItem };
+}
+
 export function resolveAmendWorkItem(activeWorkflow, lastCompletedWorkItem) {
 	if (activeWorkflow?.status === "unresolved" && workItemAssociation(activeWorkflow)) {
 		return { source: "active-workflow", workItem: workItemAssociation(activeWorkflow) };

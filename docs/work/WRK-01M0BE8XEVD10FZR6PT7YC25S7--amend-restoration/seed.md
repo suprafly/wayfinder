@@ -1,0 +1,1 @@
+Fix Wayfinder session restoration so /amend can recover the most recently completed associated BRFX Work Item from both the current persisted-state envelope and legacy completed state entries. Preserve active workflow retries, avoid creating Work Items, and fail closed when no durable association exists.

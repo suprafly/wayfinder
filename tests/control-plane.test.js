@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
-import { discoverSextantConfig, isMutatingBash, resolveAmendWorkItem } from "../src/control-plane.js";
+import { discoverSextantConfig, isMutatingBash, resolveAmendWorkItem, restoreControlPlaneState } from "../src/control-plane.js";
 
 const result = (stdout, code = 0, stderr = "") => ({ stdout, stderr, code });
 const brfxOutput = (id = "WRK-01TEST--bounded") => JSON.stringify({ applied_changes: [{ path: `docs/work/${id}/seed.md`, operation: "create_file" }] });
@@ -157,6 +157,15 @@ test("amend resolution prefers a valid unresolved active workflow", async () => 
 	const completed = { status: "completed", workItemId: "WRK-COMPLETED", seedPath: "/repo/docs/work/WRK-COMPLETED/seed.md" };
 	assert.equal(resolveAmendWorkItem(active, completed).source, "active-workflow");
 	assert.equal(resolveAmendWorkItem(active, completed).workItem.workItemId, "WRK-ACTIVE");
+});
+
+test("restoration migrates legacy completed state and selects the greatest Work Item ULID", async () => {
+	const restored = restoreControlPlaneState([
+		{ type: "custom", customType: "brfx-sextant-control-plane-state", data: { status: "completed", workItemId: "WRK-01M00000000000000000000000", seedPath: "/repo/older/seed.md" } },
+		{ type: "custom", customType: "brfx-sextant-control-plane-state", data: { status: "completed", workItemId: "WRK-01M0ZZZZZZZZZZZZZZZZZZZZZZ", seedPath: "/repo/newer/seed.md" } },
+	]);
+	assert.equal(restored.activeWorkflow, undefined);
+	assert.equal(restored.lastCompletedWorkItem.workItemId, "WRK-01M0ZZZZZZZZZZZZZZZZZZZZZZ");
 });
 
 test("restored state distinguishes workflows and completed implement does not leak audit mutation", async () => {
