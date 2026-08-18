@@ -1,0 +1,14 @@
+version: 1
+roots:
+  - path: src
+    extensions: [".js"]
+    areas: [control_plane]
+    allow_loose_files: true
+  - path: extensions
+    extensions: [".js"]
+    areas: [integration]
+    allow_loose_files: true
+  - path: tests
+    extensions: [".js"]
+    areas: [tests]
+    allow_loose_files: true

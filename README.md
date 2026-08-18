@@ -1,0 +1,44 @@
+# BRFX/Sextant Pi control plane
+
+Reusable Pi package for entering a deterministic BRFX Work Item → Sextant orientation → Sextant implementation-prompt workflow with `/implement <human intent>`.
+
+## Install
+
+From a published npm package:
+
+```sh
+pi install npm:pi-brfx-sextant-control-plane
+```
+
+From a git repository during development:
+
+```sh
+pi install git:github.com/ORG/pi-brfx-sextant-control-plane
+```
+
+The package manifest exposes `extensions/` through Pi's supported `pi` package manifest. It does not install project-specific prompts or architecture configuration: each target repository owns its Sextant configuration and `docs/prompts/implement.md`.
+
+## Flow and contracts
+
+`/implement` preserves the command argument byte-for-byte in a temporary seed, invokes `brfx work new <deterministic-slug> --seed <temp> --root <repo> --format json`, and recovers the Work Item ID and canonical seed only from BRFX's `applied_changes` JSON. BRFX is the sole creator of Work Item files. Repeating an intent creates a new Work Item because the installed CLI has no locate command and `work new` creates a fresh ID for an existing slug.
+
+It then invokes `sextant explain --root <repo> --format json`, followed by `sextant prompt assemble implement --seed <canonical-seed> --root <repo>`. Sextant resolves `architecture.yml`, then `.sextant.yml`, at the repository root; no project path is hard-coded. Assembly stdout is passed to Pi using `pi.sendUserMessage(prompt, { deliverAs: "followUp", expandPromptTemplates: false })`, which always starts the next agent turn. The gate opens only after that call succeeds.
+
+Before the transition, Pi's `tool_call` hook blocks `write`, `edit`, and common mutating bash commands. Arbitrary shell programs cannot be proven read-only from a command string, so the boundary is conservative but necessarily heuristic for bash; this limitation is recorded in control-plane evidence and does not weaken the built-in write/edit block.
+
+Evidence is persisted as a non-model custom session entry, without storing the assembled prompt body: exact intent, command/result summaries, Work Item ID, canonical seed path, transition state, gate state, and failures.
+
+## Manual Tiger Radio integration
+
+After installing this generic package, in a Tiger Radio checkout:
+
+1. Confirm `brfx`, `sextant`, and `pi` are on `PATH`.
+2. Start Pi in the Tiger Radio repository and confirm its repository-owned Sextant config is available (currently `config/architecture.yml`) and `docs/prompts/implement.md` exists.
+3. Run `/implement <small bounded task>` such as `/implement add a focused regression test for an existing behavior`.
+4. Verify BRFX created one Work Item under `docs/work/WRK-…--implement-…/` and that its `seed.md` contains the exact command intent.
+5. Verify the session evidence records successful BRFX creation, Sextant orientation, assembly, and transition, then shows mutation gate `open`.
+6. Verify a deliberately attempted write/edit before setup is blocked in a controlled fresh session; after the governed prompt turn begins, verify the agent can make the requested bounded change.
+
+Do not add Tiger Radio paths or semantics to this package.
+
+Remaining scope: `/investigate`, `/amend`, richer Work Item lookup, stronger arbitrary-shell enforcement, and a true prompt-replacement primitive if Pi adds one.

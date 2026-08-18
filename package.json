@@ -1,0 +1,14 @@
+{
+  "name": "pi-brfx-sextant-control-plane",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "keywords": ["pi-package"],
+  "pi": {
+    "extensions": ["./extensions"]
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.js",
+    "check": "node --check src/control-plane.js && node --check extensions/brfx-sextant-control-plane.js"
+  }
+}
