@@ -10,6 +10,7 @@ export const ADR_PROPOSAL_STATUSES = Object.freeze([
 	"NO_ADR_WARRANTED",
 	"INSUFFICIENT_EVIDENCE",
 ]);
+export const ADR_APPROVAL_CLASSIFICATIONS = Object.freeze(["NEW_ADR_WARRANTED", "SPECIALIZE_EXISTING", "SUPERSESSION_CANDIDATE"]);
 
 const MAX_ITEMS = 12;
 const MAX_TEXT = 12000;
@@ -30,9 +31,10 @@ export function parseAdrProposal(value) {
 
 export function normalizeAdrProposal(raw) {
 	if (!raw || typeof raw !== "object") throw new Error("ADR proposal must be an object");
-	if (!ADR_PROPOSAL_STATUSES.includes(raw.status)) throw new Error(`ADR proposal has unsupported status: ${raw.status}`);
+	const classification = raw.classification;
+	if (!ADR_PROPOSAL_STATUSES.includes(classification)) throw new Error(`ADR proposal has unsupported classification: ${classification}`);
 	const proposal = {
-		status: raw.status,
+		classification,
 		title: text(raw.title),
 		decision_summary: text(raw.decision_summary),
 		context: text(raw.context),
@@ -44,7 +46,7 @@ export function normalizeAdrProposal(raw) {
 		alternatives: list(raw.alternatives),
 		open_questions: list(raw.open_questions),
 	};
-	if (proposal.status === "NEW_ADR_WARRANTED" && (!proposal.title || !proposal.decision_summary)) throw new Error("A new ADR proposal requires title and decision_summary");
+	if (ADR_APPROVAL_CLASSIFICATIONS.includes(proposal.classification) && (!proposal.title || !proposal.decision_summary)) throw new Error("An ADR-creating proposal requires title and decision_summary");
 	return proposal;
 }
 
@@ -53,7 +55,7 @@ function list(value) { return Array.isArray(value) ? value.filter((item) => type
 
 export function formatAdrProposal(proposal) {
 	return [
-		`ADR proposal status: ${proposal.status}`,
+		`ADR proposal classification: ${proposal.classification}`,
 		proposal.title ? `Title: ${proposal.title}` : undefined,
 		proposal.decision_summary ? `Decision: ${proposal.decision_summary}` : undefined,
 		proposal.existing_authority.length ? `Existing authority:\n${proposal.existing_authority.map((item) => `- ${item}`).join("\n")}` : "Existing authority: none identified",
@@ -74,10 +76,10 @@ export function createAdrProposalWorkflow({ workContext, adrPersistence }) {
 		},
 		async complete(workItem, assistantText) {
 			const proposal = parseAdrProposal(assistantText);
-			return { proposal, proposalFingerprint: proposalFingerprint(proposal), workItemId: workItem?.workItemId };
+			return { proposal, proposalFingerprint: proposalFingerprint(proposal), approvalEligible: ADR_APPROVAL_CLASSIFICATIONS.includes(proposal.classification), workItemId: workItem?.workItemId };
 		},
 		async persistApproved(workItem, proposal) {
-			if (proposal.status !== "NEW_ADR_WARRANTED" && proposal.status !== "SUPERSESSION_CANDIDATE") throw new Error(`ADR status ${proposal.status} is not persistable`);
+			if (!ADR_APPROVAL_CLASSIFICATIONS.includes(proposal.classification)) throw new Error(`ADR classification ${proposal.classification} is not persistable`);
 			if (typeof adrPersistence !== "function") throw new Error("canonical BRFX ADR persistence is unavailable");
 			return adrPersistence(workItem, proposal);
 		},

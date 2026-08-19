@@ -12,7 +12,7 @@ import { inspectProseAuditFindings, parseAuditResult, validateAuditResult, eligi
 import { extractAuditExecutionResult } from "../src/adapters/pi.js";
 import { createBrfxWorkContext } from "../src/adapters/brfx.js";
 import { createRepositoryContext } from "../src/core/repository-context.js";
-import { ADR_PROPOSAL_MARKER, ADR_PROPOSAL_STATUSES, createAdrProposalWorkflow, normalizeAdrProposal, parseAdrProposal, proposalFingerprint } from "../src/core/adr.js";
+import { ADR_APPROVAL_CLASSIFICATIONS, ADR_PROPOSAL_MARKER, ADR_PROPOSAL_STATUSES, createAdrProposalWorkflow, normalizeAdrProposal, parseAdrProposal, proposalFingerprint } from "../src/core/adr.js";
 
 const result = (stdout, code = 0, stderr = "") => ({ stdout, stderr, code });
 const brfxOutput = (id = "WRK-01TEST--bounded") => JSON.stringify({ applied_changes: [{ path: `docs/work/${id}/seed.md`, operation: "create_file" }] });
@@ -993,17 +993,36 @@ test("reference composition root exposes BRFX, Sextant, and Pi adapters without 
 
 test("ADR proposal parsing is bounded, provider-neutral, and classifies no-ADR outcomes", () => {
 	const proposal = parseAdrProposal(`report\n${ADR_PROPOSAL_MARKER}\n${JSON.stringify({
-		status: "EXISTING_ADR_GOVERNS",
+		classification: "EXISTING_ADR_GOVERNS",
 		existing_authority: ["ADR-0001 governs the control-plane boundary"],
 		evidence: ["src/composition-root.js"],
 		open_questions: [],
 	})}`);
-	assert.ok(ADR_PROPOSAL_STATUSES.includes(proposal.status));
-	assert.equal(proposal.status, "EXISTING_ADR_GOVERNS");
+	assert.ok(ADR_PROPOSAL_STATUSES.includes(proposal.classification));
+	assert.equal(proposal.classification, "EXISTING_ADR_GOVERNS");
 	assert.deepEqual(proposal.supersedes, []);
 	assert.equal(proposalFingerprint(proposal).length, 24);
-	assert.equal(Object.hasOwn(normalizeAdrProposal({ status: "NEW_ADR_WARRANTED", title: "Canonical", decision_summary: "Decide", id: "ADR-9999", date: "2099-01-01", status_text: "accepted" }), "id"), false);
-	assert.throws(() => normalizeAdrProposal({ status: "NEW_ADR_WARRANTED" }), /requires title/);
+	const normalized = normalizeAdrProposal({ classification: "NEW_ADR_WARRANTED", title: "Canonical", decision_summary: "Decide", id: "ADR-9999", date: "2099-01-01", project: "tiger-radio", status: "accepted" });
+	assert.equal(Object.hasOwn(normalized, "id"), false); assert.equal(Object.hasOwn(normalized, "date"), false); assert.equal(Object.hasOwn(normalized, "project"), false); assert.equal(normalized.classification, "NEW_ADR_WARRANTED");
+	assert.throws(() => normalizeAdrProposal({ status: "NEW_ADR_WARRANTED", title: "Canonical", decision_summary: "Decide" }), /unsupported classification/);
+	assert.throws(() => normalizeAdrProposal({ classification: "NEW_ADR_WARRANTED" }), /requires title/);
+});
+
+test("ADR classification controls approval eligibility and semantic fingerprints ignore model metadata", async () => {
+	const workflow = createAdrProposalWorkflow({ workContext: {} });
+	for (const classification of ["NEW_ADR_WARRANTED", "SPECIALIZE_EXISTING", "SUPERSESSION_CANDIDATE"]) {
+		const proposal = normalizeAdrProposal({ classification, title: "Boundary", decision_summary: "Use the established boundary", context: "Context", status: "accepted" });
+		assert.equal(ADR_APPROVAL_CLASSIFICATIONS.includes(proposal.classification), true);
+		assert.equal((await workflow.complete({ workItemId: "WRK-ADR" }, `${ADR_PROPOSAL_MARKER}\n${JSON.stringify({ classification, title: "Boundary", decision_summary: "Use the established boundary" })}`)).approvalEligible, true);
+	}
+	for (const classification of ["EXISTING_ADR_GOVERNS", "NO_ADR_WARRANTED", "CONCEPT_OR_ARCHITECTURE_DOC_INSTEAD", "INSUFFICIENT_EVIDENCE"]) {
+		const proposal = normalizeAdrProposal({ classification, context: "Existing authority is sufficient" });
+		assert.equal(["NEW_ADR_WARRANTED", "SPECIALIZE_EXISTING", "SUPERSESSION_CANDIDATE"].includes(proposal.classification), false);
+		assert.equal((await workflow.complete({ workItemId: "WRK-ADR" }, `${ADR_PROPOSAL_MARKER}\n${JSON.stringify({ classification, context: "Existing authority is sufficient" })}`)).approvalEligible, false);
+	}
+	const base = { classification: "NEW_ADR_WARRANTED", title: "Boundary", decision_summary: "Use one boundary", context: "Context", status: "accepted", id: "ADR-0009", date: "2026-06-27", project: "tiger-radio" };
+	assert.equal(proposalFingerprint(normalizeAdrProposal(base)), proposalFingerprint(normalizeAdrProposal({ ...base, id: "ADR-9999", date: "2099-01-01", project: "other", status: "rejected" })));
+	assert.notEqual(proposalFingerprint(normalizeAdrProposal(base)), proposalFingerprint(normalizeAdrProposal({ ...base, decision_summary: "Use another boundary" })));
 });
 
 test("ADR workflow persists only through its injected canonical persistence capability", async () => {
@@ -1013,13 +1032,13 @@ test("ADR workflow persists only through its injected canonical persistence capa
 		adrPersistence: async (workItem, proposal) => { calls.push({ workItem, proposal }); return { final_status: "success" }; },
 	});
 	assert.deepEqual(await workflow.discover("/repo"), [{ id: "ADR-0001", title: "Existing authority" }]);
-	const completed = await workflow.complete({ workItemId: "WRK-ADR" }, `${ADR_PROPOSAL_MARKER}\n${JSON.stringify({ status: "NEW_ADR_WARRANTED", title: "Canonical ADR", decision_summary: "Use one owner" })}`);
-	assert.equal(completed.proposal.status, "NEW_ADR_WARRANTED");
+	const completed = await workflow.complete({ workItemId: "WRK-ADR" }, `${ADR_PROPOSAL_MARKER}\n${JSON.stringify({ classification: "NEW_ADR_WARRANTED", title: "Canonical ADR", decision_summary: "Use one owner" })}`);
+	assert.equal(completed.proposal.classification, "NEW_ADR_WARRANTED");
 	await workflow.persistApproved({ workItemId: "WRK-ADR" }, completed.proposal);
 	assert.equal(calls.length, 1);
 	assert.equal(calls[0].workItem.workItemId, "WRK-ADR");
 	assert.equal(calls[0].proposal.title, "Canonical ADR");
-	await assert.rejects(() => workflow.persistApproved({ workItemId: "WRK-ADR" }, { status: "NO_ADR_WARRANTED" }), /not persistable/);
+	await assert.rejects(() => workflow.persistApproved({ workItemId: "WRK-ADR" }, { classification: "NO_ADR_WARRANTED" }), /not persistable/);
 });
 
 test("BRFX ADR adapter returns and reads the canonical scaffold without choosing its number", async () => {
@@ -1059,8 +1078,8 @@ test("/adr stops at an explicit approval gate and exposes no mutation tools", as
 	await h.commands.adr.handler("Should the control plane have one canonical proposal boundary?", h.ctx());
 	assert.deepEqual(h.activeTools, ["read", "grep", "find", "ls"]);
 	assert.equal(h.executions.filter((call) => call.args[0] === "adr" && call.args[1] === "new").length, 0);
-	const proposal = { status: "NEW_ADR_WARRANTED", title: "Canonical proposal boundary", decision_summary: "Use one boundary", context: "Context", existing_authority: ["ADR-0001"], supersedes: [], retains: ["ADR-0001 unaffected sections"], evidence: ["src/composition-root.js"], consequences: "One owner", alternatives: [], open_questions: [] };
-	await h.handlers.agent_end({ messages: [{ role: "assistant", content: `${ADR_PROPOSAL_MARKER}\n${JSON.stringify(proposal)}` }] });
+	const proposal = { classification: "NEW_ADR_WARRANTED", title: "Canonical proposal boundary", decision_summary: "Use one boundary", context: "Context", existing_authority: ["ADR-0001"], supersedes: [], retains: ["ADR-0001 unaffected sections"], evidence: ["src/composition-root.js"], consequences: "One owner", alternatives: [], open_questions: [] };
+	await h.handlers.agent_end({ messages: [{ role: "assistant", content: `${ADR_PROPOSAL_MARKER}\n${JSON.stringify({ ...proposal, id: "ADR-0009", date: "2026-06-27", project: "tiger-radio", status: "accepted" })}` }] });
 	await h.handlers.agent_settled({}, h.ctx());
 	assert.equal(h.executions.filter((call) => call.args[0] === "adr" && call.args[1] === "new").length, 0);
 	const pending = h.entries.filter((entry) => entry.customType === "brfx-sextant-control-plane-state").at(-1).data.activeWorkflow;
@@ -1074,7 +1093,7 @@ test("/adr stops at an explicit approval gate and exposes no mutation tools", as
 test("ADR settlement captures the exact proposal after the command callback lifetime", async () => {
 	const h = makePi(); await loadExtension(h.pi, "adr-settlement-proposal-capture");
 	await h.commands.adr.handler("Should one canonical boundary govern this architecture?", h.ctx());
-	const proposal = { status: "NEW_ADR_WARRANTED", title: "Canonical boundary", decision_summary: "Use one boundary", context: "Context", existing_authority: [], supersedes: [], retains: [], evidence: ["src/composition-root.js"], consequences: "One owner", alternatives: [], open_questions: [] };
+	const proposal = { classification: "NEW_ADR_WARRANTED", title: "Canonical boundary", decision_summary: "Use one boundary", context: "Context", existing_authority: [], supersedes: [], retains: [], evidence: ["src/composition-root.js"], consequences: "One owner", alternatives: [], open_questions: [] };
 	await h.handlers.agent_end({ messages: [{ role: "assistant", content: `${ADR_PROPOSAL_MARKER}\n${JSON.stringify(proposal)}` }] });
 	await assert.doesNotReject(() => h.handlers.agent_settled({}, undefined));
 	const state = h.entries.filter((entry) => entry.customType === "brfx-sextant-control-plane-state").at(-1).data;
@@ -1096,7 +1115,7 @@ test("ADR settlement proposal errors fail closed without dereferencing cleared r
 test("stale ADR proposal fingerprints still fail closed at approval", async () => {
 	const source = makePi(); await loadExtension(source.pi, "adr-stale-source");
 	await source.commands.adr.handler("Investigate an architectural decision", source.ctx());
-	const proposal = { status: "NEW_ADR_WARRANTED", title: "Canonical", decision_summary: "Decide", context: "Context", existing_authority: [], supersedes: [], retains: [], evidence: [], consequences: "Consequences", alternatives: [], open_questions: [] };
+	const proposal = { classification: "NEW_ADR_WARRANTED", title: "Canonical", decision_summary: "Decide", context: "Context", existing_authority: [], supersedes: [], retains: [], evidence: [], consequences: "Consequences", alternatives: [], open_questions: [] };
 	await source.handlers.agent_end({ messages: [{ role: "assistant", content: `${ADR_PROPOSAL_MARKER}\n${JSON.stringify(proposal)}` }] });
 	await source.handlers.agent_settled({}, source.ctx());
 	const pending = source.entries.filter((entry) => entry.customType === "brfx-sextant-control-plane-state").at(-1).data.activeWorkflow;
@@ -1131,7 +1150,7 @@ test("/adr uses Sextant orientation without prompt assembly and authorizes only 
 		assert.equal(h.executions.some((call) => call.command === "sextant" && call.args[0] === "prompt"), false);
 		assert.ok(h.executions.some((call) => call.command === "sextant" && call.args[0] === "explain"));
 		assert.equal((await h.handlers.tool_call({ toolName: "write", input: { path: canonicalPath } })).block, true);
-		const proposal = { status: "NEW_ADR_WARRANTED", title: "Canonical proposal boundary", decision_summary: "Use one boundary", context: "Context", existing_authority: [], supersedes: [], retains: [], evidence: ["src/composition-root.js"], consequences: "One owner", alternatives: [], open_questions: [] };
+		const proposal = { classification: "NEW_ADR_WARRANTED", title: "Canonical proposal boundary", decision_summary: "Use one boundary", context: "Context", existing_authority: [], supersedes: [], retains: [], evidence: ["src/composition-root.js"], consequences: "One owner", alternatives: [], open_questions: [] };
 		await h.handlers.agent_end({ messages: [{ role: "assistant", content: `${ADR_PROPOSAL_MARKER}\n${JSON.stringify(proposal)}` }] });
 		await h.handlers.agent_settled({}, h.ctx(root));
 		assert.equal(h.executions.filter((call) => call.command === "brfx" && call.args[0] === "adr" && call.args[1] === "new").length, 0);

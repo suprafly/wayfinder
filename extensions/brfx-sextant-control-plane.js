@@ -210,6 +210,18 @@ export default function (pi) {
 			try {
 				const result = runtime.executionResult ?? extractAuditExecutionResult(event?.messages ?? []);
 				const completed = await referenceStack(runtime.ctx).adr.complete(runtime.state, result.assistant_text ?? "");
+				if (!completed.approvalEligible) {
+					runtime.state = { ...runtime.state, ...completed, status: "completed", workflowState: "complete", approvalState: "not_applicable" };
+					runtime.timing = finishWorkflowTiming(runtime.state.timing, "completed");
+				runtime.state = { ...runtime.state, timing: runtime.timing };
+				restoreAuditTools(runtime);
+				persistState(runtime.state);
+				mutationPolicy = MUTATION_POLICIES.WORK;
+				runtime.ctx.ui.notify(`ADR investigation concluded ${completed.proposal.classification}; no ADR was created.`, "info");
+				runtime.governed = false;
+				if (timingRuntime === runtime) timingRuntime = undefined;
+				return;
+				}
 				runtime.state = { ...runtime.state, ...completed, status: "awaiting_approval", workflowState: "awaiting_approval", approvalState: "pending" };
 				runtime.timing = finishWorkflowTiming(runtime.state.timing, "completed");
 				runtime.state = { ...runtime.state, timing: runtime.timing };
