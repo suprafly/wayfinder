@@ -367,6 +367,14 @@ test("repository semantic prompts delegate Concept discovery to the harness", as
 	}
 });
 
+test("audit prompt treats BRFX Work Context as already resolved", async () => {
+	const prompt = await readFile("docs/prompts/audit.md", "utf8");
+	assert.match(prompt, /already been resolved and materially supplied by Wayfinder/);
+	assert.match(prompt, /Do not rediscover the active Work Item under docs\/work/);
+	assert.doesNotMatch(prompt, /Determine whether the audit has an associated Work Item/);
+	assert.doesNotMatch(prompt, /Read its seed\.md, decisions\.md/);
+});
+
 test("audit restoration preserves workflow kind", async () => {
 	const first = makePi({ exec: (command, args) => args[0] === "explain" ? result("", 2, "orientation unavailable") : command === "brfx" ? result(brfxOutput()) : result("assembled") });
 	await loadExtension(first.pi, "audit-restore-first"); await first.commands.audit.handler("audit me", first.ctx());
@@ -407,11 +415,45 @@ test("repository context front-loads bounded topology and identifies directory t
 	} finally { await rm(root, { recursive: true, force: true }); }
 });
 
-test("audit capability restriction removes external web search but preserves local read navigation", async () => {
-	const h = makePi({ activeTools: ["read", "grep", "find", "ls", "web_search", "bash", "edit", "write"] });
+test("BRFX Work Context is materialized and active control-plane paths stay out of the landmark map", async () => {
+	const root = await mkdtemp(join(tmpdir(), "wayfinder-materialized-work-"));
+	try {
+		const work = join(root, "docs/work/WRK-REAL--audit");
+		await mkdir(join(work, "amendments"), { recursive: true });
+		await mkdir(join(work, "findings"), { recursive: true });
+		await mkdir(join(work, "runs"), { recursive: true });
+		await mkdir(join(root, "src/lib/projections"), { recursive: true });
+		await mkdir(join(root, "docs/work/unrelated"), { recursive: true });
+		await writeFile(join(work, "seed.md"), "# Real audit intent\n", "utf8");
+		await writeFile(join(work, "decisions.md"), "# Decisions\nUse the canonical owner.\n", "utf8");
+		await writeFile(join(work, "amendments/001-scope.md"), "Narrow the audit to projection ownership.\n", "utf8");
+		await writeFile(join(work, "findings/001-owner.md"), "# Canonical owner\nEvidence-backed reusable conclusion.\n", "utf8");
+		await writeFile(join(work, "runs/001-audit.yml"), "run_id: RUN-REAL\nrole: audit\n", "utf8");
+		await writeFile(join(root, "package.json"), "{}\n", "utf8");
+		const context = await createRepositoryContext().gather({
+			repositoryRoot: root,
+			workContext: { workItemId: "WRK-REAL", workItemDir: work, seedPath: join(work, "seed.md"), materialized: true, seed: { path: "docs/work/WRK-REAL--audit/seed.md", content: "# Real audit intent\n" }, decisions: { path: "docs/work/WRK-REAL--audit/decisions.md", content: "# Decisions\nUse the canonical owner.\n" }, amendments: [{ id: "001-scope", path: "docs/work/WRK-REAL--audit/amendments/001-scope.md", content: "Narrow the audit to projection ownership.\n" }], findings: [{ id: "001-owner", path: "docs/work/WRK-REAL--audit/findings/001-owner.md", content: "# Canonical owner\nEvidence-backed reusable conclusion.\n" }], runs: [{ id: "001-audit", path: "docs/work/WRK-REAL--audit/runs/001-audit.yml", content: "run_id: RUN-REAL\nrole: audit\n" }] },
+			orientation: { directConcepts: [{ realization: ["src/lib/projections/selection.ts"] }] },
+		});
+		assert.match(context.presentation, /# Real audit intent/);
+		assert.match(context.presentation, /Use the canonical owner/);
+		assert.match(context.presentation, /Narrow the audit/);
+		assert.match(context.presentation, /Evidence-backed reusable conclusion/);
+		assert.match(context.presentation, /RUN-REAL/);
+		assert.doesNotMatch(context.relevantTrees.map((tree) => tree.path).join("\n"), /docs\/work/);
+		assert.doesNotMatch(context.presentation, /docs\/work\/unrelated/);
+		assert.match(context.presentation, /src\/lib\/projections\//);
+		assert.ok(context.presentation.split("\n").length <= 90);
+	} finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test("audit capability restriction removes external research but preserves local read navigation", async () => {
+	const h = makePi({ activeTools: ["read", "grep", "find", "ls", "web_search", "web_fetch", "web-fetch", "bash", "edit", "write"] });
 	await loadExtension(h.pi, "audit-no-web-search");
 	await h.commands.audit.handler("inspect local repository", h.ctx());
 	assert.equal(h.activeTools.includes("web_search"), false);
+	assert.equal(h.activeTools.includes("web_fetch"), false);
+	assert.equal(h.activeTools.includes("web-fetch"), false);
 	assert.equal(h.activeTools.includes("read"), true);
 	assert.equal(h.activeTools.includes("grep"), true);
 });

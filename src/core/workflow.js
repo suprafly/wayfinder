@@ -18,7 +18,8 @@ export function createWayfinderCore({ workContext, finding, architectureContext,
 		async prepareGovernedTask(input) {
 			const work = await workContext.establish(input);
 			const orientation = await architectureContext.orient({ ...input, work });
-			const materializedRepository = await repository.gather({ repositoryRoot: input.repositoryRoot, workContext: work, workItem: work, orientation });
+			const materializedWork = typeof workContext.materializeWorkContext === "function" ? await workContext.materializeWorkContext(work, input.repositoryRoot) : work;
+			const materializedRepository = await repository.gather({ repositoryRoot: input.repositoryRoot, workContext: materializedWork, workItem: work, orientation });
 			const assembled = await architectureContext.assemble({ ...input, work, orientation });
 			const task = createGovernedTask({
 				...input,

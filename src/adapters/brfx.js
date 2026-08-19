@@ -1,7 +1,7 @@
 import { discoverLatestWorkItem, establishWork, resolveAmendWorkItem, resolveCurrentWorkItem, restoreWork } from "../control-plane.js";
-import { access, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { access, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, relative, resolve } from "node:path";
+import { join, relative, resolve, sep } from "node:path";
 import { findingMarkdown } from "../core/audit-findings.js";
 
 export function createBrfxWorkContext(runner, callbacks = {}) {
@@ -19,6 +19,9 @@ export function createBrfxWorkContext(runner, callbacks = {}) {
 		async detectProject(repositoryRoot) { return ensureBrfxProject(repositoryRoot); },
 		async listWorkItems(repositoryRoot) { return listBrfxWorkItems(runner, repositoryRoot); },
 		async inspectWorkItem(workItem, repositoryRoot = workItem?.repositoryRoot ?? process.cwd()) { return inspectBrfxWorkItem(runner, workItem?.workItemId ?? workItem, repositoryRoot); },
+		async materializeWorkContext(workItem, repositoryRoot = workItem?.repositoryRoot ?? process.cwd()) {
+			return materializeBrfxWorkContext(runner, workItem, repositoryRoot);
+		},
 		async resolveWorkItem(input) { return resolveCanonicalWorkItem(runner, input); },
 		async discoverLatest(repositoryRoot) {
 			if (!(await ensureBrfxProject(repositoryRoot)).detected) return undefined;
@@ -115,6 +118,36 @@ async function listBrfxWorkItems(runner, repositoryRoot) {
 async function inspectBrfxWorkItem(runner, workItemId, repositoryRoot) {
 	if (!workItemId) throw new Error("BRFX Work Item inspection requires a canonical Work Item ID");
 	return normalizeWorkItemMetadata(await runBrfxJson(runner, ["work", "inspect", workItemId], repositoryRoot, "BRFX work inspect"), repositoryRoot);
+}
+
+async function materializeBrfxWorkContext(runner, workItem, repositoryRoot) {
+	const item = typeof workItem === "object" ? workItem : await inspectBrfxWorkItem(runner, workItem, repositoryRoot);
+	if (!item?.workItemDir) return item;
+	const root = resolve(repositoryRoot);
+	const directory = resolve(item.workItemDir);
+	if (relative(root, directory).startsWith("..")) throw new Error("BRFX Work Item directory is outside the repository root");
+	const readOptional = async (path) => {
+		try { return await readFile(path, "utf8"); } catch { return undefined; }
+	};
+	const readCollection = async (name) => {
+		const collection = join(directory, name);
+		let entries;
+		try { entries = await readdir(collection, { withFileTypes: true }); } catch { return []; }
+		const files = entries.filter((entry) => entry.isFile() && !entry.name.startsWith(".")).sort((a, b) => a.name.localeCompare(b.name));
+		const records = [];
+		for (const entry of files) {
+			const path = join(collection, entry.name);
+			const content = await readOptional(path);
+			if (content !== undefined) records.push({ id: entry.name.replace(/\.md$/, ""), path: relative(root, path).split(sep).join("/"), content });
+		}
+		return records;
+	};
+	const seed = await readOptional(join(directory, "seed.md"));
+	const decisions = await readOptional(join(directory, "decisions.md"));
+	const amendments = await readCollection("amendments");
+	const findings = await readCollection("findings");
+	const runs = await readCollection("runs");
+	return { ...item, materialized: true, seed: seed === undefined ? undefined : { path: relative(root, join(directory, "seed.md")).split(sep).join("/"), content: seed }, decisions: decisions === undefined ? undefined : { path: relative(root, join(directory, "decisions.md")).split(sep).join("/"), content: decisions }, amendments, findings, runs };
 }
 
 async function listBrfxAdrs(runner, repositoryRoot) {

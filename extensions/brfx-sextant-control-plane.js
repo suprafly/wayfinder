@@ -30,7 +30,8 @@ export default function (pi) {
 	let blockedAuditMutationKinds = new Set();
 	const MAX_BLOCKED_AUDIT_MUTATIONS = 3;
 	const MUTATION_TOOL_NAMES = new Set(["write", "edit", "patch", "bash"]);
-	const EXTERNAL_RESEARCH_TOOL_NAMES = new Set(["web_search", "web-search", "web"]);
+	const EXTERNAL_RESEARCH_TOOL_NAMES = new Set(["web_search", "web-search", "web_fetch", "web-fetch", "web"]);
+	const isExternalResearchCapability = (name) => EXTERNAL_RESEARCH_TOOL_NAMES.has(String(name).toLowerCase().replace(/-/g, "_"));
 	installMutationToolOverrides();
 
 	function installMutationToolOverrides() {
@@ -141,7 +142,7 @@ export default function (pi) {
 	const restrictAuditTools = (runtime) => {
 		if (!runtime || !["audit", "adr"].includes(runtime.kind) || typeof pi.getActiveTools !== "function" || typeof pi.setActiveTools !== "function") return;
 		runtime.auditToolNamesBefore = pi.getActiveTools();
-		runtime.auditToolNames = runtime.auditToolNamesBefore.filter((name) => !MUTATION_TOOL_NAMES.has(name) && !(runtime.kind === "audit" && EXTERNAL_RESEARCH_TOOL_NAMES.has(name)));
+		runtime.auditToolNames = runtime.auditToolNamesBefore.filter((name) => !MUTATION_TOOL_NAMES.has(name) && !(runtime.kind === "audit" && isExternalResearchCapability(name)));
 		pi.setActiveTools(runtime.auditToolNames);
 		runtime.auditToolsRestricted = true;
 	};
@@ -427,9 +428,13 @@ export default function (pi) {
 			persistState(state);
 		}
 		const assembled = await orientAssemble(kind, state, promptId, ctx, runtime);
+		const brfx = referenceStack(ctx).workContext;
+		const materializedWork = typeof brfx.materializeWorkContext === "function"
+			? await brfx.materializeWorkContext(state, ctx.cwd)
+			: state.workContext ?? state;
 		const repository = await referenceStack(ctx).repositoryContext.gather({
 			repositoryRoot: ctx.cwd,
-			workContext: state.workContext ?? state,
+			workContext: materializedWork,
 			workItem: state,
 			orientation: assembled.state,
 		});
