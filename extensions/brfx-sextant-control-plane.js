@@ -15,6 +15,7 @@ import {
 	formatVerificationResults,
 } from "../src/control-plane.js";
 import { createWayfinderReferenceStack } from "../src/composition-root.js";
+import { createWayfinderVerificationPort } from "../src/core/verification.js";
 
 export default function (pi) {
 	let activeWorkflow;
@@ -69,7 +70,7 @@ export default function (pi) {
 	};
 
 	const persistState = (state) => {
-		if (state.status === "completed" || state.workflowState === "complete") {
+		if (state.status === "completed" || state.status === "unverified" || state.workflowState === "complete") {
 			lastCompletedWorkItem = state;
 			activeWorkflow = undefined;
 		} else {
@@ -83,7 +84,12 @@ export default function (pi) {
 	};
 	const recordEvidence = (evidence) => pi.appendEntry("brfx-sextant-control-plane", evidence);
 	const runner = (ctx) => ({ run: (command, args, cwd) => pi.exec(command, args, { cwd, signal: ctx.signal }) });
-	const referenceStack = (ctx) => createWayfinderReferenceStack({ runner: runner(ctx), pi, callbacks: { onState: persistState, onEvidence: recordEvidence } });
+	const referenceStack = (ctx) => createWayfinderReferenceStack({
+		runner: runner(ctx),
+		pi,
+		callbacks: { onState: persistState, onEvidence: recordEvidence },
+		verification: createWayfinderVerificationPort(({ task, state, onState, onEvidence }) => runVerification(task.repositoryRoot, runner(ctx), state, onState ?? persistState, onEvidence ?? recordEvidence)),
+	});
 
 	pi.on("session_start", async (_event, ctx) => {
 		({ activeWorkflow, lastCompletedWorkItem } = restoreControlPlaneState(ctx.sessionManager.getEntries()));
@@ -107,7 +113,12 @@ export default function (pi) {
 		if (!timingRuntime?.governed) return;
 		if (!timingRuntime.verificationReportSent) {
 			timingRuntime.state = updatePhase(timingRuntime, timingRuntime.state, "verification", "start");
-			timingRuntime.state = await runVerification(timingRuntime.ctx.cwd, runner(timingRuntime.ctx), timingRuntime.state, persistState, recordEvidence);
+			const completion = await referenceStack(timingRuntime.ctx).core.completeExecution(
+				timingRuntime.state.governedTask,
+				{ status: "completed", adapter: "pi", completed_at: new Date().toISOString() },
+				{ state: timingRuntime.state, onState: persistState, onEvidence: recordEvidence },
+			);
+			timingRuntime.state = completion.state;
 			timingRuntime.timing = timingRuntime.state.timing;
 			timingRuntime.state = updatePhase(timingRuntime, timingRuntime.state, "verification", "end");
 			if (timingRuntime.state.verification?.status !== "not_configured") {
@@ -116,8 +127,15 @@ export default function (pi) {
 				return;
 			}
 		}
-		const failed = timingRuntime.state?.verification?.status === "failed";
-		const finalState = { ...timingRuntime.state, status: failed ? "verification_failed" : "completed", workflowState: failed ? "verification_failed" : "complete", verificationState: timingRuntime.state?.verification?.status ?? "not_configured" };
+		const verificationStatus = timingRuntime.state?.verification?.status ?? "not_configured";
+		const failed = verificationStatus === "failed";
+		const verified = verificationStatus === "completed" || verificationStatus === "passed";
+		const finalState = {
+			...timingRuntime.state,
+			status: verified ? "completed" : failed ? "verification_failed" : "unverified",
+			workflowState: verified ? "complete" : failed ? "verification_failed" : "unverified",
+			verificationState: verificationStatus,
+		};
 		persistState(finalState);
 		timingRuntime.state = finalState;
 		finishTiming(timingRuntime, failed ? "failed" : "completed");

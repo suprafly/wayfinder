@@ -1,5 +1,6 @@
 import { createGovernedTask } from "./governed-task.js";
 import { assertPort, PORT_NAMES } from "./ports.js";
+import { verificationWorkflowState } from "./verification.js";
 
 export function createWayfinderCore({ workContext, architectureContext, agentExecution, verification, evidence }) {
 	assertPort(workContext, ["establish"], PORT_NAMES.WORK_CONTEXT);
@@ -26,5 +27,40 @@ export function createWayfinderCore({ workContext, architectureContext, agentExe
 		},
 		async execute(task) { return agentExecution.start(task); },
 		async verify(task, execution) { return verification.run({ task, execution }); },
+		async completeExecution(task, execution, context = {}) {
+			const state = context.state ?? {};
+			const executionState = {
+				...(state.execution ?? {}),
+				status: execution?.status ?? "completed",
+				adapter: execution?.adapter ?? task.agentAdapter,
+				completed_at: execution?.completed_at ?? new Date().toISOString(),
+			};
+			if (executionState.status !== "completed") {
+				const incomplete = {
+					...state,
+					execution: executionState,
+					verification: { status: "not_run", overall_result: "NOT_RUN", phases: [], reason: "agent execution did not complete" },
+					verificationState: "not_run",
+					workflowState: "failed",
+				};
+				context.onState?.(incomplete);
+				context.onEvidence?.({ type: "verification-skipped", workflowKind: task.workflowKind, workItemId: task.workItem?.workItemId, reason: "agent execution did not complete" });
+				return { state: incomplete, verification: incomplete.verification, execution: executionState, workflowState: "failed" };
+			}
+			const result = await verification.run({ task, execution, state, onState: context.onState, onEvidence: context.onEvidence });
+			const next = result?.verification
+				? { ...result, execution: executionState }
+				: { ...state, execution: executionState, verification: result };
+			const verificationResult = next.verification ?? {};
+			const workflowState = verificationWorkflowState(verificationResult);
+			const completed = { ...next, workflowState, verificationState: verificationResult.status ?? "not_configured" };
+			context.onState?.(completed);
+			context.onEvidence?.({
+				commandKind: task.workflowKind,
+				workItemId: task.workItem?.workItemId,
+				verificationTransition: { status: workflowState, executionStatus: executionState.status },
+			});
+			return { state: completed, verification: verificationResult, execution: executionState, workflowState };
+	},
 	};
 }

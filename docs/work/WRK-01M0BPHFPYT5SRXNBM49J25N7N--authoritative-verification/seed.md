@@ -1,0 +1,5 @@
+# Implement authoritative harness-owned verification in Wayfinder
+
+Complete Wayfinder's provider-neutral VerificationPort and workflow transition so agent execution is never verification. Wayfinder must run an explicit repository-owned verification contract after governed agent execution, capture actual commands, arguments, cwd, timestamps, durations, stdout, stderr, exit codes, cancellation/failure, and persist phase and overall results. Required passing phases alone may produce verified; failures produce verification_failed; skipped or absent contracts remain unverified. Keep verification outside Pi, BRFX, Sextant, and model prompt logic.
+
+Preserve the existing governed-task, BRFX/Sextant/Pi adapter, mutation-policy, audit read-only, timing, evidence, retry/restoration, front-loaded orientation, /work, /assemble, /implement, /audit, and /amend behavior. Make final reporting a projection of Wayfinder verification truth, never a source of truth. Add deterministic core and fixture failure-path tests, document the lifecycle and PASS/FAIL/NOT_RUN semantics, and do not modify Tiger Radio or create another ADR.

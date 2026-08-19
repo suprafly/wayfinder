@@ -182,7 +182,7 @@ function verificationPhaseResult(phase, status, extra = {}) {
 }
 
 export function formatVerificationResults(verification) {
-	const lines = ["# Wayfinder verification results", ""];
+	const lines = ["# Wayfinder authoritative verification", ""];
 	for (const phase of verification?.phases ?? []) {
 		const label = phase.status === "passed" ? "PASS" : phase.status === "failed" ? "FAIL" : "NOT_RUN";
 		const detail = phase.status === "failed" ? ` — ${phase.error ?? `exit ${phase.exit_code}`}` : phase.status === "not_run" ? ` — ${phase.reason ?? "not configured"}` : "";
@@ -769,7 +769,7 @@ export async function transitionToGovernedTurn(prompt, state, transitioner, onSt
 		evidenceRefs: [],
 	});
 	await (agentExecution ? agentExecution.start({ ...governedTask, governingMessage: governedPrompt }) : transitioner.sendUserMessage(governedPrompt, { deliverAs: "followUp", expandPromptTemplates: false }));
-	const next = { ...state, status: "verification_pending", workflowState: "verification_pending", implementationState: "complete", verificationState: "pending", verification: { status: "pending", overall_result: "NOT_RUN", phases: [] }, transitionState: "succeeded", transitionAt, governedMessageComposed: true, mutationPolicy: state.workflowKind === "implement" ? MUTATION_POLICIES.IMPLEMENT : state.mutationPolicy };
+	const next = { ...state, governedTask, status: "verification_pending", workflowState: "verification_pending", implementationState: "complete", verificationState: "pending", verification: { status: "pending", overall_result: "NOT_RUN", phases: [] }, transitionState: "succeeded", transitionAt, governedMessageComposed: true, mutationPolicy: state.workflowKind === "implement" ? MUTATION_POLICIES.IMPLEMENT : state.mutationPolicy };
 	onState(next);
 	onEvidence({ commandKind: state.workflowKind, workItemId: state.workItemId, promptId: state.promptId, transition: { status: "succeeded", timestamp: transitionAt, orientationFirst: true, orientationBytes: Buffer.byteLength(state.orientationProjection), assembledPromptBytes: Buffer.byteLength(prompt), agentAdapter: agentExecution?.name ?? "pi" }, governedMessageComposed: true, governedTask, mutationPolicy: next.mutationPolicy });
 	return next;

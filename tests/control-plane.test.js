@@ -7,6 +7,7 @@ import { analyzeDirectRules, buildOrientationProjection, buildArchitecturalOrien
 import { createGovernedTask } from "../src/core/governed-task.js";
 import { createWayfinderCore } from "../src/core/workflow.js";
 import { createWayfinderReferenceStack } from "../src/composition-root.js";
+import { createWayfinderVerificationPort } from "../src/core/verification.js";
 
 const result = (stdout, code = 0, stderr = "") => ({ stdout, stderr, code });
 const brfxOutput = (id = "WRK-01TEST--bounded") => JSON.stringify({ applied_changes: [{ path: `docs/work/${id}/seed.md`, operation: "create_file" }] });
@@ -565,4 +566,29 @@ test("reference composition root exposes BRFX, Sextant, and Pi adapters without 
 	assert.equal(stack.agentExecution.name, "pi");
 	assert.equal(stack.agentExecution.capabilities().resume, true);
 	assert.equal(typeof stack.core.prepareGovernedTask, "function");
+});
+
+test("workflow core owns authoritative verification after agent execution", async () => {
+	const calls = [];
+	const states = [];
+	const core = createWayfinderCore({
+		workContext: { establish: async () => ({ workItemId: "WRK-AUTH", seedPath: "/repo/seed.md" }) },
+		architectureContext: { orient: async () => ({ projection: "orientation" }), assemble: async () => ({ prompt: "prompt" }) },
+		agentExecution: { capabilities: () => ({}), start: async () => ({ status: "completed", adapter: "fake" }) },
+		verification: createWayfinderVerificationPort(async ({ execution }) => {
+			calls.push(execution);
+			return { status: "completed", overall_result: "PASS", phases: [{ id: "check", status: "passed", required: true }] };
+		}),
+		evidence: { record: () => {} },
+	});
+	const task = await core.prepareGovernedTask({ workflowKind: "audit", repositoryRoot: "/repo", intent: "exact", mutationPolicy: "audit-read-only" });
+	const result = await core.completeExecution(task, { status: "completed", adapter: "fake" }, { state: {}, onState: (state) => states.push(state) });
+	assert.equal(calls.length, 1);
+	assert.equal(result.workflowState, "verification_complete");
+	assert.equal(result.state.execution.status, "completed");
+	assert.equal(states.at(-1).verification.overall_result, "PASS");
+
+	const skipped = await core.completeExecution(task, { status: "failed", adapter: "fake" }, { state: {} });
+	assert.equal(skipped.workflowState, "failed");
+	assert.equal(calls.length, 1);
 });
