@@ -3,7 +3,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { analyzeDirectRules, buildOrientationProjection, buildArchitecturalOrientationProjection, composeGovernedPrompt, createWorkflowTiming, deriveRuleFamilyCandidates, discoverLatestWorkItem, discoverSextantConfig, discoverVerificationConfig, elapsedForTiming, finishWorkflowTiming, formatElapsed, formatVerificationResults, isMutatingBash, orientWithSextant, parseOrientationInventory, resolveAmendWorkItem, restoreControlPlaneState, runVerification, selectDirectArchitectures, selectDirectConcepts, selectDirectRules, selectRuleFamilies, transitionToGovernedTurn, updateWorkflowPhase } from "../src/control-plane.js";
+import { analyzeDirectRules, buildOrientationProjection, buildArchitecturalOrientationProjection, composeGovernedPrompt, createWorkflowTiming, deriveRuleFamilyCandidates, discoverLatestWorkItem, discoverSextantConfig, discoverVerificationConfig, elapsedForTiming, finishWorkflowTiming, formatElapsed, formatVerificationResults, isMutatingBash, isUnsafeVerificationCommand, orientWithSextant, parseOrientationInventory, resolveAmendWorkItem, restoreControlPlaneState, runVerification, selectDirectArchitectures, selectDirectConcepts, selectDirectRules, selectRuleFamilies, transitionToGovernedTurn, updateWorkflowPhase } from "../src/control-plane.js";
 import { createGovernedTask } from "../src/core/governed-task.js";
 import { createWayfinderCore } from "../src/core/workflow.js";
 import { createWayfinderReferenceStack } from "../src/composition-root.js";
@@ -524,6 +524,41 @@ test("verification preserves NOT_RUN without configuration and blocks mutating s
 		assert.equal(next.verification.overall_result, "NOT_RUN");
 		assert.equal(next.verification.status, "not_configured");
 		assert.equal(isMutatingBash("touch should-not-run"), true);
+	} finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test("verification contracts validate workflow scope, cwd, fingerprint, and optional semantics", async () => {
+	const root = await mkdtemp(join(tmpdir(), "wayfinder-contract-"));
+	try {
+		await writeFile(join(root, "wayfinder.json"), JSON.stringify({ version: 1, verification: { phases: [
+			{ id: "audit_check", workflows: ["audit"], command: "check", args: [], required: true, cwd: "subdir" },
+			{ id: "implement_tests", workflows: ["implement"], command: "test", args: [], required: true },
+			{ id: "optional", workflows: ["audit"], command: "advisory", args: [], required: false },
+		] } }), "utf8");
+		const config = await discoverVerificationConfig(root);
+		assert.equal(config.phases[0].resolvedCwd, join(root, "subdir"));
+		assert.equal(typeof config.fingerprint, "string"); assert.equal(config.source, "wayfinder.json");
+		let clock = 0; const calls = [];
+		const audit = await runVerification(root, { run: async (command, args, cwd) => { calls.push({ command, args, cwd }); clock += 5; return { code: command === "advisory" ? 3 : 0, stdout: "out", stderr: "warn" }; } }, { workflowKind: "audit" }, () => {}, () => {}, () => ++clock);
+		assert.deepEqual(calls.map((call) => call.command), ["check", "advisory"]); assert.equal(audit.verification.status, "completed");
+		assert.equal(audit.verification.contract.fingerprint, config.fingerprint); assert.equal(audit.verification.phases[1].optional, true);
+		const implement = await runVerification(root, { run: async () => ({ code: 0, stdout: "", stderr: "" }) }, { workflowKind: "implement" }, () => {}, () => {});
+		assert.equal(implement.verification.phases.length, 1);
+		await writeFile(join(root, "wayfinder.json"), JSON.stringify({ verification: { phases: [{ id: "escape", cwd: "..", command: "check" }] } }), "utf8");
+		await assert.rejects(() => discoverVerificationConfig(root), /escapes/);
+		assert.equal(isUnsafeVerificationCommand("git", ["commit"]), true);
+	} finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test("required not-run and no applicable verification remain unverified", async () => {
+	const root = await mkdtemp(join(tmpdir(), "wayfinder-contract-unverified-"));
+	try {
+		await writeFile(join(root, "wayfinder.json"), JSON.stringify({ verification: { phases: [{ id: "missing", workflows: ["audit"], required: true }] } }), "utf8");
+		const next = await runVerification(root, { run: async () => { throw new Error("must not run"); } }, { workflowKind: "audit" }, () => {}, () => {});
+		assert.equal(next.verification.status, "unverified");
+		await writeFile(join(root, "wayfinder.json"), JSON.stringify({ verification: { phases: [{ id: "implement_only", workflows: ["implement"], command: "check" }] } }), "utf8");
+		const none = await runVerification(root, { run: async () => { throw new Error("must not run"); } }, { workflowKind: "audit" }, () => {}, () => {});
+		assert.equal(none.verification.status, "unverified"); assert.equal(none.verification.overall_result, "NOT_RUN");
 	} finally { await rm(root, { recursive: true, force: true }); }
 });
 

@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { access, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { createGovernedTask } from "./core/governed-task.js";
 
 export class ControlPlaneError extends Error {}
@@ -161,20 +161,49 @@ export async function discoverVerificationConfig(cwd) {
 			const source = await readFile(path, "utf8");
 			let parsed;
 			try { parsed = JSON.parse(source); } catch { throw new ControlPlaneError(`Wayfinder verification configuration ${relativePath} is not valid JSON`); }
+			const schemaVersion = parsed?.version ?? parsed?.verification?.version ?? 1;
+			if (!Number.isInteger(schemaVersion) || schemaVersion < 1) throw new ControlPlaneError(`Wayfinder verification configuration ${relativePath} has an invalid schema version`);
 			const phases = parsed?.verification?.phases;
 			if (!Array.isArray(phases)) throw new ControlPlaneError(`Wayfinder verification configuration ${relativePath} must define verification.phases[]`);
-			return { path, phases: phases.map((phase, index) => {
+			const ids = new Set();
+			const knownWorkflows = new Set(["implement", "audit"]);
+			const normalized = phases.map((phase, index) => {
 				if (!phase || typeof phase.id !== "string" || !/^[a-z0-9][a-z0-9_-]*$/.test(phase.id)) throw new ControlPlaneError(`Wayfinder verification phase ${index + 1} has an invalid id`);
+				const unsupported = Object.keys(phase ?? {}).filter((key) => !["id", "command", "args", "required", "workflows", "cwd", "description"].includes(key));
+				if (unsupported.length) throw new ControlPlaneError(`Wayfinder verification phase ${phase.id ?? index + 1} has unsupported fields: ${unsupported.join(", ")}`);
+				if (ids.has(phase.id)) throw new ControlPlaneError(`Wayfinder verification phase ${phase.id} is duplicated`);
+				ids.add(phase.id);
 				if (phase.command !== undefined && (typeof phase.command !== "string" || !phase.command)) throw new ControlPlaneError(`Wayfinder verification phase ${phase.id} has an invalid command`);
 				if (phase.args !== undefined && (!Array.isArray(phase.args) || phase.args.some((arg) => typeof arg !== "string"))) throw new ControlPlaneError(`Wayfinder verification phase ${phase.id} has invalid args`);
-				return { id: phase.id, command: phase.command, args: phase.args ?? [], required: phase.required !== false, description: typeof phase.description === "string" ? phase.description : undefined };
-			}) };
+				if (phase.required !== undefined && typeof phase.required !== "boolean") throw new ControlPlaneError(`Wayfinder verification phase ${phase.id} has an invalid required flag`);
+				if (phase.workflows !== undefined && (!Array.isArray(phase.workflows) || phase.workflows.length === 0 || phase.workflows.some((workflow) => typeof workflow !== "string" || !knownWorkflows.has(workflow)))) throw new ControlPlaneError(`Wayfinder verification phase ${phase.id} has invalid workflows`);
+				if (phase.cwd !== undefined && (typeof phase.cwd !== "string" || isAbsolute(phase.cwd))) throw new ControlPlaneError(`Wayfinder verification phase ${phase.id} has an unsafe cwd`);
+				const phaseCwd = resolve(cwd, phase.cwd ?? ".");
+				if (relative(resolve(cwd), phaseCwd).startsWith("..") || isAbsolute(relative(resolve(cwd), phaseCwd))) throw new ControlPlaneError(`Wayfinder verification phase ${phase.id} cwd escapes the repository`);
+				return { id: phase.id, command: phase.command, args: phase.args ?? [], required: phase.required !== false, workflows: phase.workflows ? [...phase.workflows] : ["implement", "audit"], cwd: phase.cwd ?? ".", resolvedCwd: phaseCwd, description: typeof phase.description === "string" ? phase.description : undefined };
+			});
+			const fingerprint = createHash("sha256").update(stableSerialize({ version: schemaVersion, phases: normalized.map(({ resolvedCwd, ...phase }) => phase) })).digest("hex");
+			return { path, source: relative(cwd, path) || relativePath, schemaVersion, fingerprint, phases: normalized };
 		} catch (error) {
 			if (error?.code === "ENOENT") continue;
 			throw error;
 		}
 	}
 	return undefined;
+}
+
+function stableSerialize(value) {
+	if (Array.isArray(value)) return `[${value.map(stableSerialize).join(",")}]`;
+	if (value && typeof value === "object") return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${stableSerialize(value[key])}`).join(",")}}`;
+	return JSON.stringify(value);
+}
+
+export function isUnsafeVerificationCommand(command, args) {
+	const normalized = `${command} ${args.join(" ")}`.replace(/\s+/g, " ").trim();
+	if (isMutatingBash(normalized)) return true;
+	if (/(^|\s)(rm|rmdir|mv|cp|install|mkdir|touch|chmod|chown|truncate|dd|tee)(\s|$)/.test(normalized)) return true;
+	if (/(^|\s)git\s+(add|commit|merge|rebase|reset|checkout|switch|restore|clean|cherry-pick|apply|mv|rm|pull|push)(\s|$)/.test(normalized)) return true;
+	return /(^|\s)(npm|pnpm|yarn|bun)\s+(install|add|remove|uninstall|update|link|publish)(\s|$)/.test(normalized);
 }
 
 function verificationPhaseResult(phase, status, extra = {}) {
@@ -186,7 +215,7 @@ export function formatVerificationResults(verification) {
 	for (const phase of verification?.phases ?? []) {
 		const label = phase.status === "passed" ? "PASS" : phase.status === "failed" ? "FAIL" : "NOT_RUN";
 		const detail = phase.status === "failed" ? ` — ${phase.error ?? `exit ${phase.exit_code}`}` : phase.status === "not_run" ? ` — ${phase.reason ?? "not configured"}` : "";
-		lines.push(`${phase.id}: ${label}${detail}`);
+		lines.push(`${phase.id}: ${label}${phase.optional === true ? " (optional)" : ""}${detail}`);
 	}
 	if (verification?.error) lines.push(`configuration: FAIL — ${verification.error}`);
 	lines.push("", `overall verification result: ${verification?.overall_result ?? "NOT_RUN"}`, "Report these results exactly. Do not claim checks that are not present. Do not upgrade NOT_RUN to PASS. Do not hide failures or advisories. Do not modify the repository during this final reporting turn.");
@@ -207,35 +236,39 @@ export async function runVerification(cwd, runner, state, onState, onEvidence, n
 		return next;
 	}
 	if (!config) {
-		const verification = { status: "not_configured", overall_result: "NOT_RUN", started_at: new Date(startedAtMs).toISOString(), completed_at: new Date(now()).toISOString(), config_path: undefined, phases: [] };
+		const verification = { status: "not_configured", overall_result: "NOT_RUN", reason: "no repository verification contract configured", started_at: new Date(startedAtMs).toISOString(), completed_at: new Date(now()).toISOString(), config_path: undefined, contract: undefined, phases: [] };
 		const next = { ...state, verification, verificationState: "not_configured" };
 		onState(next);
 		onEvidence({ commandKind: state.workflowKind, workItemId: state.workItemId, verification, verificationReport: formatVerificationResults(verification) });
 		return next;
 	}
 	const phases = [];
-	for (const phase of config.phases) {
+	const applicable = config.phases.filter((phase) => phase.workflows.includes(state.workflowKind));
+	if (state.workflowKind === "audit" && applicable.some((phase) => phase.command && isUnsafeVerificationCommand(phase.command, phase.args))) {
+		const verification = { status: "failed", overall_result: "FAIL", reason: "audit verification contract contains an obviously mutating command", config_path: config.path, contract: { source: config.source, schemaVersion: config.schemaVersion, fingerprint: config.fingerprint }, started_at: new Date(startedAtMs).toISOString(), completed_at: new Date(now()).toISOString(), phases: [] };
+		const next = { ...state, verification, verificationState: "failed" };
+		onState(next); onEvidence({ commandKind: state.workflowKind, workItemId: state.workItemId, verification, verificationReport: formatVerificationResults(verification) });
+		return next;
+	}
+	for (const phase of applicable) {
 		if (!phase.command) {
-			phases.push(verificationPhaseResult(phase, "not_run", { reason: "not configured" }));
+			phases.push(verificationPhaseResult(phase, "not_run", { optional: !phase.required, reason: "not configured", workflow: state.workflowKind, cwd: phase.resolvedCwd }));
 			continue;
 		}
 		const phaseStartedMs = now();
 		const command = [phase.command, ...phase.args];
-		if ((phase.command === "bash" || phase.command === "sh") && isMutatingBash(phase.args.join(" "))) {
-			phases.push(verificationPhaseResult(phase, "failed", { command, cwd, started_at: new Date(phaseStartedMs).toISOString(), completed_at: new Date(now()).toISOString(), elapsed_ms: Math.max(0, now() - phaseStartedMs), error: "blocked mutating verification command" }));
-			continue;
-		}
 		try {
-			const result = await runner.run(phase.command, phase.args, cwd);
+			const result = await runner.run(phase.command, phase.args, phase.resolvedCwd);
 			const completedMs = now();
-			phases.push(verificationPhaseResult(phase, result.code === 0 ? "passed" : "failed", { command, cwd, stdout: result.stdout, stderr: result.stderr, exit_code: result.code, started_at: new Date(phaseStartedMs).toISOString(), completed_at: new Date(completedMs).toISOString(), elapsed_ms: Math.max(0, completedMs - phaseStartedMs), ...(result.code === 0 ? {} : { error: `exit ${result.code}` }) }));
+			phases.push(verificationPhaseResult(phase, result.code === 0 ? "passed" : "failed", { optional: !phase.required, workflow: state.workflowKind, cwd: phase.resolvedCwd, stdout: result.stdout, stderr: result.stderr, exit_code: result.code, started_at: new Date(phaseStartedMs).toISOString(), completed_at: new Date(completedMs).toISOString(), elapsed_ms: Math.max(0, completedMs - phaseStartedMs), ...(result.code === 0 ? {} : { error: `exit ${result.code}` }) }));
 		} catch (error) {
 			const completedMs = now();
-			phases.push(verificationPhaseResult(phase, "failed", { command, cwd, started_at: new Date(phaseStartedMs).toISOString(), completed_at: new Date(completedMs).toISOString(), elapsed_ms: Math.max(0, completedMs - phaseStartedMs), error: error instanceof Error ? error.message : String(error) }));
+			phases.push(verificationPhaseResult(phase, "failed", { optional: !phase.required, workflow: state.workflowKind, cwd: phase.resolvedCwd, started_at: new Date(phaseStartedMs).toISOString(), completed_at: new Date(completedMs).toISOString(), elapsed_ms: Math.max(0, completedMs - phaseStartedMs), error: error instanceof Error ? error.message : String(error) }));
 		}
 	}
-	const requiredFailures = phases.filter((phase) => phase.required && phase.status !== "passed");
-	const verification = { status: requiredFailures.length ? "failed" : "completed", overall_result: requiredFailures.length ? "FAIL" : "PASS", config_path: config.path, started_at: new Date(startedAtMs).toISOString(), completed_at: new Date(now()).toISOString(), phases };
+	const requiredFailures = phases.filter((phase) => phase.required && phase.status === "failed");
+	const requiredNotRun = phases.filter((phase) => phase.required && phase.status === "not_run");
+	const verification = { status: requiredFailures.length ? "failed" : requiredNotRun.length || applicable.length === 0 ? "unverified" : "completed", overall_result: requiredFailures.length ? "FAIL" : requiredNotRun.length || applicable.length === 0 ? "NOT_RUN" : "PASS", reason: requiredFailures.length ? "required verification phase failed" : requiredNotRun.length || applicable.length === 0 ? "required verification phase did not run or no phase applies" : undefined, config_path: config.path, contract: { source: config.source, schemaVersion: config.schemaVersion, fingerprint: config.fingerprint }, started_at: new Date(startedAtMs).toISOString(), completed_at: new Date(now()).toISOString(), phases };
 	const next = { ...state, verification, verificationState: verification.status };
 	onState(next);
 	onEvidence({ commandKind: state.workflowKind, workItemId: state.workItemId, verification, verificationReport: formatVerificationResults(verification) });

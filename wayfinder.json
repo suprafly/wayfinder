@@ -5,36 +5,42 @@
       {
         "id": "focused_tests",
         "description": "Repository-specific focused tests are not configured by Wayfinder.",
+        "workflows": ["implement"],
         "required": false
       },
       {
         "id": "analyzer_compiler",
         "command": "npm",
         "args": ["run", "check"],
+        "workflows": ["implement", "audit"],
         "required": true
       },
       {
         "id": "architecture_check",
         "command": "sextant",
         "args": ["check", "--root", ".", "--format", "json"],
+        "workflows": ["implement", "audit"],
         "required": true
       },
       {
         "id": "architecture_audit",
         "command": "sextant",
         "args": ["audit", "--root", ".", "--format", "json"],
+        "workflows": ["implement", "audit"],
         "required": true
       },
       {
         "id": "diff_check",
         "command": "git",
         "args": ["diff", "--check"],
+        "workflows": ["implement", "audit"],
         "required": true
       },
       {
         "id": "broad_tests",
         "command": "npm",
         "args": ["test"],
+        "workflows": ["implement"],
         "required": true
       }
     ]
