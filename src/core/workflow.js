@@ -2,13 +2,15 @@ import { createGovernedTask } from "./governed-task.js";
 import { assertPort, PORT_NAMES } from "./ports.js";
 import { verificationWorkflowState } from "./verification.js";
 import { eligibleAuditFindings, findingMarkdown, findingPersistenceKey, parseAuditResult } from "./audit-findings.js";
+import { slugifyFindingTitle } from "./finding.js";
 
-export function createWayfinderCore({ workContext, architectureContext, agentExecution, verification, evidence }) {
+export function createWayfinderCore({ workContext, finding, architectureContext, agentExecution, verification, evidence }) {
 	assertPort(workContext, ["establish"], PORT_NAMES.WORK_CONTEXT);
 	assertPort(architectureContext, ["orient", "assemble"], PORT_NAMES.ARCHITECTURE_CONTEXT);
 	assertPort(agentExecution, ["capabilities", "start"], PORT_NAMES.AGENT_EXECUTION);
 	assertPort(verification, ["run"], PORT_NAMES.VERIFICATION);
 	assertPort(evidence, ["record"], PORT_NAMES.EVIDENCE);
+	const findingWorkflow = finding ?? (typeof workContext.recordFinding === "function" ? { execute: (workItem, input) => workContext.recordFinding(workItem, input) } : undefined);
 
 	return {
 		async prepareGovernedTask(input) {
@@ -79,18 +81,18 @@ export function createWayfinderCore({ workContext, architectureContext, agentExe
 				const persisted = [];
 				const rejected = [...(parsed.rejected ?? [])];
 				const already = new Set(state.auditPersistence?.persistedKeys ?? []);
-				for (const finding of eligible.eligible) {
-					const key = findingPersistenceKey(finding);
-					if (already.has(key)) { rejected.push({ candidate: finding, accepted: false, reason: "already persisted" }); continue; }
+				for (const candidate of eligible.eligible) {
+					const key = findingPersistenceKey(candidate);
+					if (already.has(key)) { rejected.push({ candidate, accepted: false, reason: "already persisted" }); continue; }
 					try {
-						if (typeof workContext.recordFinding !== "function") throw new Error("WorkContextPort does not support finding creation");
-						const result = await workContext.recordFinding(task.workItem, { ...finding, slug: finding.title, markdown: findingMarkdown(finding), ...(state.auditRunId ? { runId: state.auditRunId } : {}) });
+						if (!findingWorkflow?.execute) throw new Error("FindingWorkflow is unavailable");
+						const result = await findingWorkflow.execute(task.workItem, { ...candidate, slug: candidate.slug ?? slugifyFindingTitle(candidate.title), markdown: findingMarkdown(candidate), ...(state.auditRunId ? { runId: state.auditRunId } : {}) });
 						already.add(key);
-						persisted.push({ finding, key, result });
-						context.onEvidence?.({ type: "audit-finding-recorded", workItemId: task.workItem?.workItemId, finding, result, verificationState: verificationResult.status });
+						persisted.push({ finding: candidate, key, result });
+						context.onEvidence?.({ type: "audit-finding-recorded", workItemId: task.workItem?.workItemId, finding: candidate, result, verificationState: verificationResult.status });
 					} catch (error) {
-						rejected.push({ candidate: finding, accepted: false, reason: `BRFX finding persistence failed: ${error.message}` });
-						context.onEvidence?.({ type: "audit-finding-persistence-failed", workItemId: task.workItem?.workItemId, finding, error: error.message, verificationState: verificationResult.status });
+						rejected.push({ candidate, accepted: false, reason: `BRFX finding persistence failed: ${error.message}` });
+						context.onEvidence?.({ type: "audit-finding-persistence-failed", workItemId: task.workItem?.workItemId, finding: candidate, error: error.message, verificationState: verificationResult.status });
 					}
 				}
 				if (persisted.length > 0 && typeof workContext.validate === "function") {

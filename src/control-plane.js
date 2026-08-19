@@ -207,7 +207,35 @@ export async function discoverVerificationConfig(cwd) {
 			throw error;
 		}
 	}
-	return undefined;
+	return discoverRepositoryVerification(cwd);
+}
+
+async function discoverRepositoryVerification(cwd) {
+	const phases = [];
+	const justfile = resolve(cwd, "Justfile");
+	const lowerJustfile = resolve(cwd, "justfile");
+	let justSource;
+	for (const path of [justfile, lowerJustfile]) {
+		try { justSource = await readFile(path, "utf8"); break; } catch (error) { if (error?.code !== "ENOENT") throw error; }
+	}
+	const recipes = new Set((justSource?.match(/^[ \t]*([A-Za-z][A-Za-z0-9_-]*)[ \t]*(?:[^:#\n]*)?:/gm) ?? []).map((line) => line.trim().split(/\s|:/, 1)[0]));
+	if (recipes.has("arch")) phases.push({ id: "repository_architecture", command: "just", args: ["arch"], required: true, workflows: ["implement", "audit"], cwd: ".", description: "Repository-owned architecture check" });
+	if (recipes.has("audit")) phases.push({ id: "repository_audit", command: "just", args: ["audit"], required: false, workflows: ["audit"], cwd: ".", description: "Repository-owned architecture audit advisory" });
+	if (phases.length === 0) {
+		try {
+			const packageJson = JSON.parse(await readFile(resolve(cwd, "package.json"), "utf8"));
+			if (typeof packageJson?.scripts?.check === "string") phases.push({ id: "package_check", command: "npm", args: ["run", "check"], required: true, workflows: ["implement", "audit"], cwd: ".", description: "Repository package check" });
+			if (typeof packageJson?.scripts?.test === "string") phases.push({ id: "package_tests", command: "npm", args: ["test"], required: true, workflows: ["implement"], cwd: ".", description: "Repository package tests" });
+		} catch (error) { if (error?.code !== "ENOENT") throw new ControlPlaneError(`repository package verification discovery failed: ${error.message}`); }
+	}
+	try {
+		await access(resolve(cwd, ".git"));
+		if (phases.some((phase) => phase.workflows.includes("audit"))) phases.push({ id: "diff_check", command: "git", args: ["diff", "--check"], required: true, workflows: ["audit", "implement"], cwd: ".", description: "Repository diff whitespace check" });
+	} catch (error) { if (error?.code !== "ENOENT") throw error; }
+	if (phases.length === 0) return undefined;
+	const normalized = phases.map((phase) => ({ ...phase, resolvedCwd: resolve(cwd, phase.cwd) }));
+	const fingerprint = createHash("sha256").update(stableSerialize({ version: 1, phases })).digest("hex");
+	return { path: undefined, source: "repository conventions", schemaVersion: 1, fingerprint, phases: normalized };
 }
 
 function stableSerialize(value) {

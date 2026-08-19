@@ -807,6 +807,41 @@ test("reference composition root exposes BRFX, Sextant, and Pi adapters without 
 	assert.equal(stack.agentExecution.name, "pi");
 	assert.equal(stack.agentExecution.capabilities().resume, true);
 	assert.equal(typeof stack.core.prepareGovernedTask, "function");
+	assert.equal(typeof stack.finding.execute, "function");
+});
+
+test("audit delegates durable candidates to the composed finding workflow with the audit run", async () => {
+	const recorded = [];
+	const core = createWayfinderCore({
+		workContext: { establish: async () => ({ workItemId: "WRK-COMPOSE-FIND", seedPath: "/repo/seed.md" }) },
+		finding: { execute: async (workItem, input) => { recorded.push({ workItem, input }); return { id: "F-1" }; } },
+		architectureContext: { orient: async () => ({}), assemble: async () => ({ prompt: "prompt" }) },
+		agentExecution: { capabilities: () => ({}), start: async () => ({ status: "completed" }) },
+		verification: createWayfinderVerificationPort(async () => ({ status: "completed", overall_result: "PASS", phases: [] })),
+		evidence: { record: () => {} },
+	});
+	const task = await core.prepareGovernedTask({ workflowKind: "audit", repositoryRoot: "/repo", intent: "selection projections", mutationPolicy: "audit-read-only" });
+	const completion = await core.completeExecution(task, { status: "completed", structured_result: { durableFindingCandidates: [{ title: "Missing target coverage", conclusion: "Two canonical target variants lack explicit projection tests.", evidence: ["src/lib/types/selection.ts", "tests/unit/zine-editor/projections/selectionProjection.test.ts"], durable: true }] } }, { state: { auditRunId: "RUN-FIND" } });
+	assert.equal(recorded.length, 1);
+	assert.equal(recorded[0].workItem.workItemId, "WRK-COMPOSE-FIND");
+	assert.equal(recorded[0].input.slug, "missing-target-coverage");
+	assert.equal(recorded[0].input.runId, "RUN-FIND");
+	assert.match(recorded[0].input.markdown, /Two canonical target variants/);
+	assert.equal(completion.state.auditPersistence.finalFindingCount, 1);
+});
+
+test("repository verification discovers and executes existing Justfile checks without a Wayfinder artifact", async () => {
+	const root = await mkdtemp(join(tmpdir(), "wayfinder-convention-verification-"));
+	try {
+		await writeFile(join(root, "Justfile"), "arch:\n    true\n\naudit:\n    true\n", "utf8");
+		await writeFile(join(root, ".git"), "gitdir: /tmp/not-used\n", "utf8");
+		const calls = [];
+		const next = await runVerification(root, { run: async (command, args, cwd) => { calls.push({ command, args, cwd }); return result("ok"); } }, { workflowKind: "audit", workItemId: "WRK-CONVENTION" }, () => {}, () => {});
+		assert.deepEqual(calls.map((call) => [call.command, ...call.args]), [["just", "arch"], ["just", "audit"], ["git", "diff", "--check"]]);
+		assert.equal(next.verification.status, "completed");
+		assert.equal(next.verification.overall_result, "PASS");
+		assert.equal(next.verification.phases.find((phase) => phase.id === "repository_audit").optional, true);
+	} finally { await rm(root, { recursive: true, force: true }); }
 });
 
 test("reference composition root wires the real repository VerificationPort by default", async () => {

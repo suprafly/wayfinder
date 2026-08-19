@@ -252,8 +252,8 @@ export default function (pi) {
 		try { resolution = await referenceStack(ctx).workContext.resolveCurrent({ activeWorkflow, lastCompletedWorkItem, command: "finding" }); }
 		catch (error) { throw new ControlPlaneError(`/${"finding"} requires an existing BRFX Work Item: ${error.message}`); }
 		const workContext = referenceStack(ctx).workContext;
-		if (typeof workContext.recordFinding !== "function") throw new ControlPlaneError("BRFX finding persistence is unavailable; no finding was recorded.");
-		const result = await workContext.recordFinding({ ...resolution.workItem, repositoryRoot: ctx.cwd }, { slug, markdown });
+		const finding = referenceStack(ctx).finding;
+		const result = await finding.execute({ ...resolution.workItem, repositoryRoot: ctx.cwd }, { slug, markdown });
 		if (typeof workContext.validate === "function") await workContext.validate({ ...resolution.workItem, repositoryRoot: ctx.cwd });
 		recordEvidence({ commandKind: "finding", workItemId: resolution.workItem.workItemId, slug, result });
 		const path = result?.applied_changes?.find((change) => change.operation === "create_file")?.path;
