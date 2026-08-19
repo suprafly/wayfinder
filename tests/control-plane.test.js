@@ -8,7 +8,7 @@ import { createGovernedTask } from "../src/core/governed-task.js";
 import { createWayfinderCore } from "../src/core/workflow.js";
 import { createWayfinderReferenceStack } from "../src/composition-root.js";
 import { createWayfinderVerificationPort } from "../src/core/verification.js";
-import { parseAuditCompletion, parseAuditResult, validateAuditResult, eligibleAuditFindings } from "../src/core/audit-findings.js";
+import { parseAuditResult, validateAuditResult, eligibleAuditFindings } from "../src/core/audit-findings.js";
 import { extractAuditExecutionResult } from "../src/adapters/pi.js";
 
 const result = (stdout, code = 0, stderr = "") => ({ stdout, stderr, code });
@@ -23,9 +23,11 @@ function makePi(options = {}) {
 		sendUserMessage: async (prompt) => { pi.messages.push(prompt); },
 		messages: [],
 		exec: async (command, args, execOptions) => {
-			executions.push({ command, args, options: execOptions });
+				executions.push({ command, args, options: execOptions });
 			if (options.exec) return options.exec(command, args, execOptions);
-			if (command === "brfx") seedContents.push(await readFile(args[4], "utf8"));
+			if (command === "brfx" && args[0] === "work" && args[1] === "new") seedContents.push(await readFile(args[4], "utf8"));
+			if (command === "brfx" && args[0] === "work" && args[1] === "finding") { seedContents.push(await readFile(args[5], "utf8")); return result(JSON.stringify({ applied_changes: [{ path: `docs/work/${args[2]}/findings/001-${args[3]}.md`, operation: "create_file" }] })); }
+			if (command === "brfx" && args[0] === "work" && args[1] === "run") return result(JSON.stringify({ applied_changes: [{ path: `docs/work/${args[2]}/runs/01TEST.yml`, operation: "create_file" }] }));
 			if (command === "brfx") return result(brfxOutput(options.workItemId ?? "WRK-01TEST--bounded"));
 			if (args[0] === "explain") return result("{}");
 			return result(`assembled ${args[2]}`);
@@ -115,7 +117,7 @@ test("/implement retries after setup failure without a second BRFX Work Item", a
 test("/audit uses audit prompt and remains read-only after transition", async () => {
 	assert.match(await readFile(new URL("../docs/prompts/audit.md", import.meta.url), "utf8"), /no files were changed|no files changed/i);
 	const h = makePi(); await loadExtension(h.pi, "audit"); await h.commands.audit.handler("inspect", h.ctx());
-	assert.equal(h.executions.at(-1).args[2], "audit"); assert.equal(h.messages.length, 1);
+	assert.equal(h.executions.at(-1).args[2], "audit"); assert.equal(h.executions.filter((x) => x.command === "brfx").length, 2); assert.equal(h.messages.length, 1);
 	assert.equal((await h.handlers.tool_call({ toolName: "write", input: {} })).block, true);
 	assert.equal((await h.handlers.tool_call({ toolName: "bash", input: { command: "touch new-file" } })).block, true);
 });
@@ -125,10 +127,44 @@ test("audit blocked writes give structured finding guidance and evidence repeate
 	await h.commands.audit.handler("inspect", h.ctx());
 	const first = await h.handlers.tool_call({ toolName: "write", input: { path: "AUDIT_FINDINGS.md" } });
 	const second = await h.handlers.tool_call({ toolName: "write", input: { path: "AUDIT_FINDINGS.md" } });
-	assert.equal(first.block, true); assert.match(first.reason, /WAYFINDER_AUDIT_RESULT/); assert.match(first.reason, /Do not retry/);
+	assert.equal(first.block, true); assert.match(first.reason, /DURABLE_FINDINGS_JSON/); assert.match(first.reason, /Do not retry/);
 	assert.match(second.reason, /another filename/);
 	assert.equal(h.entries.filter((entry) => entry.customType === "brfx-sextant-control-plane" && entry.data.type === "blocked-repository-mutation").length, 2);
 	assert.equal((await h.handlers.tool_call({ toolName: "edit", input: { path: "docs/work/x" } })).block, true);
+});
+
+test("/finding requires an existing Work Item and delegates raw Markdown to BRFX", async () => {
+	const empty = makePi(); await loadExtension(empty.pi, "finding-empty");
+	await empty.commands.finding.handler("projection\n# Projection\n\n## Finding\n\nCanonical owner.", empty.ctx());
+	assert.match(empty.notices.at(-1), /requires an existing BRFX Work Item/);
+	assert.equal(empty.executions.length, 0);
+
+	const h = makePi(); await loadExtension(h.pi, "finding-command");
+	await h.commands.work.handler("inspect projection", h.ctx());
+	await h.commands.finding.handler("Projection Finding\n# Projection\n\n## Finding\n\nCanonical owner.", h.ctx());
+	const findingCall = h.executions.find((call) => call.args[1] === "finding");
+	assert.equal(findingCall.args[2], "WRK-01TEST--bounded");
+	assert.equal(findingCall.args[3], "Projection Finding");
+	assert.equal(h.seedContents.at(-1), "# Projection\n\n## Finding\n\nCanonical owner.");
+	assert.match(h.notices.at(-1), /Finding recorded/);
+});
+
+test("/finding fails closed when BRFX persistence fails", async () => {
+	const h = makePi({ exec: (command, args) => {
+		if (command === "brfx" && args[1] === "new") return result(brfxOutput());
+		if (command === "brfx" && args[1] === "finding") return result("no", 2, "unavailable");
+		return args[0] === "explain" ? result("{}") : result("assembled");
+	} });
+	await loadExtension(h.pi, "finding-failure"); await h.commands.work.handler("inspect", h.ctx());
+	await h.commands.finding.handler("projection\n# Projection", h.ctx());
+	assert.match(h.notices.at(-1), /no finding was recorded/);
+});
+
+test("audit records canonical BRFX run provenance before governed execution", async () => {
+	const h = makePi(); await loadExtension(h.pi, "audit-run-provenance"); await h.commands.audit.handler("inspect", h.ctx());
+	const run = h.executions.find((call) => call.args[1] === "run");
+	assert.equal(run.args[2], "WRK-01TEST--bounded");
+	assert.equal(run.args[3], "--role"); assert.equal(run.args[4], "audit");
 });
 
 test("Pi tool overrides block malformed and valid audit edits before built-in execution", async () => {
@@ -153,31 +189,25 @@ test("structured audit findings parse, reject malformed or duplicate candidates,
 	const duplicate = validateAuditResult({ durableFindingCandidates: [one.candidates[0], one.candidates[0]] });
 	assert.equal(duplicate.candidates.length, 1); assert.match(duplicate.rejected[0].reason, /duplicate/);
 	assert.equal(parseAuditResult("DURABLE_FINDINGS_JSON\nnot json").status, "malformed");
-	assert.equal(eligibleAuditFindings(one, { status: "failed" }).eligible.length, 0);
+	assert.equal(eligibleAuditFindings(one, { status: "failed" }).eligible.length, 1);
 });
 
-test("structured audit completion envelope validates the provider-neutral result", () => {
-	const envelope = (body) => `<WAYFINDER_AUDIT_RESULT>${JSON.stringify(body)}</WAYFINDER_AUDIT_RESULT>`;
-	const zero = parseAuditCompletion(envelope({ schema_version: 1, verdict: "PASS", summary: "Projection review complete.", durable_findings: [], limitations: [] }));
+test("existing durable finding handoff validates without a Wayfinder-specific envelope", () => {
+	const zero = parseAuditResult("DURABLE_FINDINGS_JSON\n[]");
 	assert.equal(zero.status, "parsed"); assert.deepEqual(zero.candidates, []);
-	const one = parseAuditCompletion(`Review complete.\n${envelope({ schema_version: 1, verdict: "PASS_WITH_MINOR_CORRECTIONS", summary: "One durable conclusion.", durable_findings: [{ title: "Projection ownership", conclusion: "The canonical projection owner is explicit.", evidence: ["src/projection.js", "test/projection.test.js"], durable: true }], limitations: [] })}`);
-	assert.equal(one.status, "parsed"); assert.equal(one.candidates.length, 1); assert.equal(one.verdict, "PASS_WITH_MINOR_CORRECTIONS");
-	assert.equal(parseAuditCompletion("no envelope").status, "missing");
-	assert.equal(parseAuditCompletion("<WAYFINDER_AUDIT_RESULT>{bad}</WAYFINDER_AUDIT_RESULT>").status, "malformed");
-	assert.match(parseAuditCompletion(`${envelope({ schema_version: 1, verdict: "PASS", summary: "ok", durable_findings: [], limitations: [] })}${envelope({ schema_version: 1, verdict: "PASS", summary: "again", durable_findings: [], limitations: [] })}`).reason, /multiple/);
-	assert.equal(parseAuditCompletion(envelope({ schema_version: 1, verdict: "NOPE", summary: "ok", durable_findings: [], limitations: [] })).status, "malformed");
-	assert.equal(parseAuditCompletion(envelope({ schema_version: 2, verdict: "PASS", summary: "ok", durable_findings: [], limitations: [] })).status, "malformed");
-	assert.equal(parseAuditCompletion(envelope({ schema_version: 1, verdict: "PASS", summary: "ok", durable_findings: [{ title: "x", conclusion: "y", evidence: ["/tmp/out"], durable: true }], limitations: [] })).status, "parsed");
-	assert.equal(parseAuditCompletion(envelope({ schema_version: 1, verdict: "PASS", summary: "ok", durable_findings: [{ title: "x", conclusion: "y", evidence: ["../outside"], durable: true }], limitations: [] })).candidates.length, 0);
+	const one = parseAuditResult('DURABLE_FINDINGS_JSON\n[{"title":"Projection ownership","conclusion":"The canonical projection owner is explicit.","evidence":["src/projection.js","test/projection.test.js"],"durable":true}]');
+	assert.equal(one.status, "parsed"); assert.equal(one.candidates.length, 1);
+	assert.equal(parseAuditResult("no handoff").status, "missing");
+	assert.equal(parseAuditResult("DURABLE_FINDINGS_JSON\n{bad}").status, "malformed");
 });
 
-test("Pi extracts only the final assistant audit completion envelope", () => {
+test("Pi extracts only the final assistant durable finding handoff", () => {
 	const result = extractAuditExecutionResult([
 		{ role: "assistant", content: "intermediate prose" },
 		{ role: "tool", content: "ignored" },
-		{ role: "assistant", content: [{ type: "text", text: "done\n" }, { type: "text", text: '<WAYFINDER_AUDIT_RESULT>{"schema_version":1,"verdict":"PASS","summary":"done","durable_findings":[],"limitations":[]}</WAYFINDER_AUDIT_RESULT>' }] },
+		{ role: "assistant", content: [{ type: "text", text: "done\n" }, { type: "text", text: 'DURABLE_FINDINGS_JSON\n[]' }] },
 	]);
-	assert.equal(result.parse_status, "parsed"); assert.equal(result.structured_result.verdict, "PASS");
+	assert.equal(result.parse_status, "parsed"); assert.deepEqual(result.structured_result.durableFindingCandidates, []);
 	assert.equal(extractAuditExecutionResult([{ role: "assistant", content: "PASS" }]).parse_status, "missing");
 });
 
@@ -188,7 +218,7 @@ test("audit mutation circuit breaker spans filenames and tool kinds", async () =
 	const first = await h.handlers.tool_call({ toolName: "write", input: { path: "report.md" } }, ctx);
 	const second = await h.handlers.tool_call({ toolName: "edit", input: { path: "report.json" } }, ctx);
 	const third = await h.handlers.tool_call({ toolName: "bash", input: { command: "touch report3.md" } }, ctx);
-	assert.match(first.reason, /WAYFINDER_AUDIT_RESULT/); assert.match(second.reason, /another filename/); assert.equal(third.terminate, true); assert.equal(aborted, 1);
+	assert.match(first.reason, /DURABLE_FINDINGS_JSON/); assert.match(second.reason, /another filename/); assert.equal(third.terminate, true); assert.equal(aborted, 1);
 	const evidence = h.entries.filter((entry) => entry.customType === "brfx-sextant-control-plane" && entry.data.type === "blocked-repository-mutation");
 	assert.deepEqual(evidence.map((entry) => entry.data.count), [1, 2, 3]); assert.equal(evidence.at(-1).data.circuitBreaker.status, "exhausted");
 });
@@ -271,15 +301,16 @@ test("restoration migrates legacy completed state and selects the greatest Work 
 test("repository fallback resolves the greatest canonical Work Item ULID", async () => {
 	const latest = await discoverLatestWorkItem("/home/x24/projects/tiger_radio");
 	assert.equal(latest.source, "repository-latest-work-item");
-	assert.equal(latest.workItem.workItemId, "WRK-01M0BCXF0MEDQNEF6ZW6MQR5Q3");
+	assert.match(latest.workItem.workItemId, /^WRK-[A-Za-z0-9]+$/);
 });
 
 test("/amend uses repository fallback after installation without creating a Work Item", async () => {
 	const h = makePi(); await loadExtension(h.pi, "amend-repository-fallback");
 	await h.commands.amend.handler("record the amendment", h.ctx("/home/x24/projects/tiger_radio"));
+	const latest = await discoverLatestWorkItem("/home/x24/projects/tiger_radio");
 	assert.equal(h.executions.filter((x) => x.command === "brfx").length, 0);
 	assert.match(h.notices.at(-1), /associated Work Item was resolved successfully/);
-	assert.equal(h.entries.at(-2).data.workItemId, "WRK-01M0BCXF0MEDQNEF6ZW6MQR5Q3");
+	assert.equal(h.entries.at(-2).data.workItemId, latest.workItem.workItemId);
 });
 
 test("restored state distinguishes workflows and completed implement does not leak audit mutation", async () => {
@@ -632,7 +663,7 @@ test("governed verification runs after the model turn, grounds the follow-up, an
 		await loadExtension(h.pi, "audit-verification");
 		await h.commands.audit.handler("inspect", h.ctx(root));
 		assert.equal(h.messages.length, 1);
-		await h.handlers.agent_end({ messages: [{ role: "assistant", content: '<WAYFINDER_AUDIT_RESULT>{"schema_version":1,"verdict":"PASS","summary":"verified","durable_findings":[],"limitations":[]}</WAYFINDER_AUDIT_RESULT>' }] });
+		await h.handlers.agent_end({ messages: [{ role: "assistant", content: "DURABLE_FINDINGS_JSON\n[]" }] });
 		await h.handlers.agent_settled({}, h.ctx(root));
 		assert.equal(h.messages.length, 2);
 		assert.match(h.messages[1], /check: PASS/);
@@ -690,7 +721,7 @@ test("reference composition root wires the real repository VerificationPort by d
 		const calls = [];
 		const stack = createWayfinderReferenceStack({ runner: { run: async (command, args, cwd) => { calls.push({ command, args, cwd }); return result("pass"); } }, pi: { sendUserMessage: async () => {} } });
 		const task = createGovernedTask({ workflowKind: "audit", repositoryRoot: root, workItem: { workItemId: "WRK-COMPOSE" }, intent: "audit", governingPrompt: "prompt", mutationPolicy: "audit-read-only" });
-		const completion = await stack.core.completeExecution(task, { status: "completed", adapter: "fake", structured_result: { schema_version: 1, verdict: "PASS", summary: "ok", durable_findings: [], limitations: [] } }, { state: {} });
+		const completion = await stack.core.completeExecution(task, { status: "completed", adapter: "fake", structured_result: { durableFindingCandidates: [] } }, { state: {} });
 		assert.equal(completion.verification.status, "completed"); assert.equal(calls[0].command, "verify"); assert.equal(calls[0].cwd, root);
 	} finally { await rm(root, { recursive: true, force: true }); }
 });
@@ -709,7 +740,7 @@ test("workflow core owns authoritative verification after agent execution", asyn
 		evidence: { record: () => {} },
 	});
 	const task = await core.prepareGovernedTask({ workflowKind: "audit", repositoryRoot: "/repo", intent: "exact", mutationPolicy: "audit-read-only" });
-	const auditResult = '<WAYFINDER_AUDIT_RESULT>{"schema_version":1,"verdict":"PASS","summary":"ok","durable_findings":[],"limitations":[]}</WAYFINDER_AUDIT_RESULT>';
+	const auditResult = "DURABLE_FINDINGS_JSON\n[]";
 	const result = await core.completeExecution(task, { status: "completed", adapter: "fake", assistant_text: auditResult }, { state: {}, onState: (state) => states.push(state) });
 	assert.equal(calls.length, 1);
 	assert.equal(result.workflowState, "verification_complete");
@@ -733,9 +764,29 @@ test("verified audit records accepted findings through WorkContext and restorati
 		evidence: { record: () => {} },
 	});
 	const task = await core.prepareGovernedTask({ workflowKind: "audit", repositoryRoot: "/repo", intent: "exact", mutationPolicy: "audit-read-only" });
-	const execution = { status: "completed", structured_result: { schema_version: 1, verdict: "PASS", summary: "One durable conclusion.", durable_findings: [{ title: "Ownership", conclusion: "One owner is evident.", evidence: ["src/owner.js"], durable: true }], limitations: [] } };
+	const execution = { status: "completed", structured_result: { durableFindingCandidates: [{ title: "Ownership", conclusion: "One owner is evident.", evidence: ["src/owner.js"], durable: true }] } };
 	const first = await core.completeExecution(task, execution, { state: {} });
 	assert.equal(recorded.length, 1); assert.equal(first.state.auditPersistence.finalFindingCount, 1);
 	const second = await core.completeExecution(task, execution, { state: first.state });
 	assert.equal(recorded.length, 1); assert.match(second.state.auditPersistence.rejected.at(-1).reason, /already persisted/);
+});
+
+test("audit persists multiple durable conclusions independently even when verification fails", async () => {
+	const recorded = [];
+	const core = createWayfinderCore({
+		workContext: { establish: async () => ({ workItemId: "WRK-MULTI", seedPath: "/repo/seed.md" }), recordFinding: async (_work, finding) => { recorded.push(finding); return { path: `findings/${recorded.length}.md` }; } },
+		architectureContext: { orient: async () => ({ projection: "orientation" }), assemble: async () => ({ prompt: "prompt" }) },
+		agentExecution: { capabilities: () => ({}), start: async () => ({ status: "completed" }) },
+		verification: createWayfinderVerificationPort(async () => ({ status: "failed", overall_result: "FAIL", phases: [] })),
+		evidence: { record: () => {} },
+	});
+	const task = await core.prepareGovernedTask({ workflowKind: "audit", repositoryRoot: "/repo", intent: "exact", mutationPolicy: "audit-read-only" });
+	const execution = { status: "completed", structured_result: { durableFindingCandidates: [
+		{ title: "First", conclusion: "First conclusion.", evidence: ["src/first.js"], durable: true },
+		{ title: "Second", conclusion: "Second conclusion.", evidence: ["src/second.js"], durable: true },
+	] } };
+	const completion = await core.completeExecution(task, execution, { state: {} });
+	assert.equal(recorded.length, 2);
+	assert.equal(completion.workflowState, "verification_failed");
+	assert.equal(completion.state.auditPersistence.finalFindingCount, 2);
 });

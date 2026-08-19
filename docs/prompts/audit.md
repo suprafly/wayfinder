@@ -21,13 +21,12 @@ Wayfinder owns configured repository verification after the governed audit turn.
 
 Do not edit, write, delete, rename, format, generate, or otherwise mutate repository files. Do not run mutating commands. Do not perform opportunistic cleanup. Do not create, modify, or supersede an ADR without explicit human approval. Do not create a Work Item; the control plane owns that lifecycle.
 
-Repository mutation remains forbidden throughout this audit. Returning the structured result below completes the audit. Do not write this result to disk, create audit report files, write findings manually, learn BRFX paths, or search `docs/work/` for a persistence route. After any blocked write/edit, do not try another filename or format; return the completion result instead. End with exactly one machine-readable envelope as the final section, using this form:
+Repository mutation remains forbidden throughout this audit. Do not write an audit report or finding file, learn BRFX paths, or search `docs/work/` for a persistence route. After any blocked write/edit, do not try another filename or format; complete the audit response instead. Include a bounded `DURABLE_FINDINGS_JSON` section in the final response using the existing handoff convention:
 
-`<WAYFINDER_AUDIT_RESULT>`
-`{"schema_version":1,"verdict":"PASS","summary":"...","durable_findings":[],"limitations":[]}`
-`</WAYFINDER_AUDIT_RESULT>`
+`DURABLE_FINDINGS_JSON`
+`[{"title":"...","conclusion":"...","evidence":["path/to/file"],"durable":true}]`
 
-The allowed verdicts are `PASS`, `PASS_WITH_MINOR_CORRECTIONS`, and `ARCHITECTURAL_REDIRECTION_REQUIRED`. Use bounded concise strings, repository-relative evidence paths, and only genuinely durable findings with `durable: true`. Use an empty `durable_findings` array when there is nothing worth preserving. Do not include commands, destination paths, persistence instructions, transcripts, or reasoning in the envelope. Wayfinder independently verifies the repository and persists eligible findings through BRFX after your response.
+Use an empty JSON array when there is nothing worth preserving. Include only genuinely durable conclusions with repository-relative evidence paths. Do not include commands, destination paths, persistence instructions, transcripts, or reasoning in this section. Wayfinder independently verifies the repository and invokes the reusable BRFX finding capability after your response.
 
 ## Final report
 

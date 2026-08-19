@@ -36,7 +36,9 @@ The package manifest exposes `extensions/` through Pi's supported `pi` package m
 
 `/implement <intent>` is the composed implementation workflow: Work Item → orientation → `implement` assembly → governed agent task → implementation mutation policy → Wayfinder verification.
 
-`/audit <intent>` is the composed product-read-only workflow: Work Item → orientation → `audit` assembly → governed Pi turn → structured `WAYFINDER_AUDIT_RESULT` completion → authoritative harness verification → structured finding policy. Returning the final `<WAYFINDER_AUDIT_RESULT>...</WAYFINDER_AUDIT_RESULT>` envelope completes the audit; the agent must not write the result, report files, findings, or BRFX paths. Repeated blocked mutations are bounded and circuit-broken. Only the WorkContext adapter may create BRFX control-plane findings after successful verification. Zero findings is valid; failed, unverified, or incomplete-result audits do not promote findings.
+`/audit <intent>` is the composed product-read-only workflow: Work Item → BRFX audit run provenance → orientation → `audit` assembly → governed Pi turn → existing `DURABLE_FINDINGS_JSON` handoff → authoritative harness verification → `/finding` through WorkContext → BRFX. The agent must not write the result, report files, findings, or BRFX paths. Repeated blocked mutations are bounded and circuit-broken. Only the WorkContext adapter may create BRFX control-plane findings after Wayfinder regains control. Zero findings is valid, and finding persistence remains separate from authoritative verification status.
+
+`/finding <slug>\n<markdown>` records concise Markdown against the active or most recently completed canonical BRFX Work Item. It delegates to `brfx work finding`; Wayfinder does not choose the destination or local finding number and never writes under `docs/work/.../findings/` directly.
 
 `/amend <intent>` resolves the Work Item associated with the active workflow or most recently completed workflow, then falls back to the greatest canonical BRFX Work Item ULID under the current repository's `docs/work/` when a new Pi session has no Wayfinder entries. It then enters the BRFX amendment boundary. The installed BRFX CLI currently exposes `work new`, `work finding`, and `work run`, but no supported amendment operation, so this command reports that capability gap without creating or modifying amendment files. It does not create a Work Item.
 
@@ -68,7 +70,7 @@ The control-plane boundary is provider-neutral: exact intent → work context �
 
 For audits, Wayfinder records parse status, candidate counts, accepted/rejected candidates, verification state, blocked-write events, BRFX command results, and persisted finding keys as control-plane evidence. A restored audit reuses those keys, so a finding successfully recorded before a Pi restart is not created again. Finding creation failures remain visible and are never reported as persisted.
 
-The audit completion contract is a provider-neutral JSON object with `schema_version: 1`, verdict `PASS`, `PASS_WITH_MINOR_CORRECTIONS`, or `ARCHITECTURAL_REDIRECTION_REQUIRED`, bounded `summary`, `durable_findings`, and `limitations`, enclosed as the final `WAYFINDER_AUDIT_RESULT` section. The model verdict is separate from Wayfinder verification; only verified audits promote explicitly durable findings. Missing or invalid envelopes remain incomplete/unverified.
+The audit handoff reuses the existing bounded `DURABLE_FINDINGS_JSON` convention. The model's prose remains transient; Wayfinder parses only concise durable candidates, and the model's self-check claims remain separate from authoritative verification. Missing or malformed handoffs remain unverified, while valid candidates remain independently reportable when verification fails or is unavailable.
 
 ## Harness-owned verification
 

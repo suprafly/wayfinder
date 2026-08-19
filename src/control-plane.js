@@ -120,13 +120,17 @@ export function restoreControlPlaneState(entries) {
 }
 
 export function resolveAmendWorkItem(activeWorkflow, lastCompletedWorkItem) {
+	return resolveCurrentWorkItem(activeWorkflow, lastCompletedWorkItem, "/amend");
+}
+
+export function resolveCurrentWorkItem(activeWorkflow, lastCompletedWorkItem, command = "work") {
 	if (activeWorkflow?.status === "unresolved" && workItemAssociation(activeWorkflow)) {
 		return { source: "active-workflow", workItem: workItemAssociation(activeWorkflow) };
 	}
 	if (workItemAssociation(lastCompletedWorkItem)) {
 		return { source: "completed-workflow", workItem: workItemAssociation(lastCompletedWorkItem) };
 	}
-	throw new ControlPlaneError("/amend could not resolve an associated BRFX Work Item; no active or completed Work Item is available.");
+	throw new ControlPlaneError(`/${command} could not resolve an associated BRFX Work Item; no active or completed Work Item is available.`);
 }
 
 export async function discoverLatestWorkItem(cwd) {

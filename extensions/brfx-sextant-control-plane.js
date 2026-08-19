@@ -56,10 +56,10 @@ export default function (pi) {
 		}
 		const reason = isAudit
 			? blockedAuditMutationCount === 1
-				? "Audit is repository-read-only. Do not retry writes or edits. Complete the audit by returning WAYFINDER_AUDIT_RESULT in your final response. Wayfinder will persist eligible findings after verification."
+				? "Audit is repository-read-only. Do not retry writes or edits. Complete the audit by returning the existing DURABLE_FINDINGS_JSON result section in your final response. Wayfinder will persist eligible findings after verification."
 				: blockedAuditMutationCount === 2
-					? "Repository persistence remains unavailable. Do not try another filename or file format. Complete the audit now using WAYFINDER_AUDIT_RESULT."
-					: "Audit mutation budget exhausted. Stop attempting repository mutations and return WAYFINDER_AUDIT_RESULT now."
+					? "Repository persistence remains unavailable. Do not try another filename or file format. Complete the audit now using DURABLE_FINDINGS_JSON."
+					: "Audit mutation budget exhausted. Stop attempting repository mutations and return DURABLE_FINDINGS_JSON now."
 			: `Mutation policy ${mutationPolicy} blocks repository ${toolName === "edit" ? "edits" : "writes"}.`;
 		const exhausted = isAudit && blockedAuditMutationCount >= MAX_BLOCKED_AUDIT_MUTATIONS;
 		if (exhausted) {
@@ -122,14 +122,14 @@ export default function (pi) {
 			runtime.state = state;
 			persistState(state);
 		}
-		const outcome = runtime.state?.status === "policy_exhausted" ? "policy exhausted" : runtime.state?.verification?.status === "completed" ? "verified" : runtime.state?.verification?.status === "failed" ? "verification failed" : "unverified";
+		const outcome = runtime.state?.status === "policy_exhausted" ? "policy exhausted" : runtime.state?.status === "finding_persistence_failed" ? "finding persistence failed" : runtime.state?.verification?.status === "completed" ? "verified" : runtime.state?.verification?.status === "failed" ? "verification failed" : "unverified";
 		const findingSuffix = runtime.kind === "audit" && runtime.state?.auditPersistence ? ` · ${runtime.state.auditPersistence.finalFindingCount ?? 0} findings${runtime.state.auditPersistence.finalFindingCount === 1 ? " recorded" : ""}` : "";
 		if (notify && runtime.ctx?.ui?.notify) runtime.ctx.ui.notify(`Wayfinder · ${runtime.kind} · ${formatElapsed(timing.elapsed_ms)} · ${status === "failed" && outcome !== "verification failed" ? "failed" : outcome}${findingSuffix}`, status === "failed" || outcome === "verification failed" ? "error" : "info");
 		if (timingRuntime === runtime) timingRuntime = undefined;
 	};
 
 	const persistState = (state) => {
-		if (state.status === "completed" || state.status === "verification_failed" || state.status === "policy_exhausted" || state.status === "unverified" || state.workflowState === "complete") {
+		if (state.status === "completed" || state.status === "verification_failed" || state.status === "finding_persistence_failed" || state.status === "policy_exhausted" || state.status === "unverified" || state.workflowState === "complete") {
 			lastCompletedWorkItem = state;
 			activeWorkflow = undefined;
 		} else {
@@ -196,17 +196,18 @@ export default function (pi) {
 		const verificationStatus = timingRuntime.state?.verification?.status ?? "not_configured";
 		const failed = verificationStatus === "failed";
 		const auditIncomplete = timingRuntime.kind === "audit" && timingRuntime.state?.auditPersistence?.parseStatus !== "parsed";
+		const findingPersistenceFailed = timingRuntime.kind === "audit" && timingRuntime.state?.auditPersistence?.persistenceFailed;
 		const verified = !auditIncomplete && (verificationStatus === "completed" || verificationStatus === "passed");
 		const incompleteExecution = timingRuntime.state?.execution?.status !== "completed";
 		const finalState = {
 			...timingRuntime.state,
-			status: incompleteExecution ? (timingRuntime.state.circuitBreaker ? "policy_exhausted" : "failed") : verified ? "completed" : failed ? "verification_failed" : "unverified",
-			workflowState: incompleteExecution ? "failed" : verified ? "complete" : failed ? "verification_failed" : "unverified",
+			status: incompleteExecution ? (timingRuntime.state.circuitBreaker ? "policy_exhausted" : "failed") : findingPersistenceFailed ? "finding_persistence_failed" : verified ? "completed" : failed ? "verification_failed" : "unverified",
+			workflowState: incompleteExecution ? "failed" : findingPersistenceFailed ? "finding_persistence_failed" : verified ? "complete" : failed ? "verification_failed" : "unverified",
 			verificationState: verificationStatus,
 		};
 		persistState(finalState);
 		timingRuntime.state = finalState;
-		finishTiming(timingRuntime, failed ? "failed" : "completed");
+		finishTiming(timingRuntime, failed || findingPersistenceFailed ? "failed" : "completed");
 	});
 	pi.on("session_shutdown", async () => {
 		clearTimingTimer();
@@ -221,10 +222,33 @@ export default function (pi) {
 	});
 
 	async function establish(kind, intent, ctx, runtime) {
-		const state = await referenceStack(ctx).workContext.establish({ intent, repositoryRoot: ctx.cwd, activeWorkflow, workflowKind: kind, timing: runtime?.timing });
+		let state = await referenceStack(ctx).workContext.establish({ intent, repositoryRoot: ctx.cwd, activeWorkflow, workflowKind: kind, timing: runtime?.timing });
+		if (kind === "audit" && !state.auditRunRecorded) {
+			const workContext = referenceStack(ctx).workContext;
+			if (typeof workContext.recordRun !== "function") throw new ControlPlaneError("BRFX audit provenance is unavailable; audit remains closed.");
+			await workContext.recordRun({ ...state, repositoryRoot: ctx.cwd }, "audit");
+			state = { ...state, auditRunRecorded: true };
+			persistState(state);
+		}
 		persistTimedState(runtime, state);
 		mutationPolicy = state.mutationPolicy;
 		return state;
+	}
+
+	async function handleFinding(payload, ctx) {
+		const lines = String(payload ?? "").split(/\r?\n/);
+		const slug = lines.shift()?.trim();
+		const markdown = lines.join("\n").trim();
+		if (!slug || !markdown) throw new ControlPlaneError("/finding requires a finding slug on the first line and Markdown content after it.");
+		let resolution;
+		try { resolution = await referenceStack(ctx).workContext.resolveCurrent({ activeWorkflow, lastCompletedWorkItem, command: "finding" }); }
+		catch (error) { throw new ControlPlaneError(`/${"finding"} requires an existing BRFX Work Item: ${error.message}`); }
+		const workContext = referenceStack(ctx).workContext;
+		if (typeof workContext.recordFinding !== "function") throw new ControlPlaneError("BRFX finding persistence is unavailable; no finding was recorded.");
+		const result = await workContext.recordFinding({ ...resolution.workItem, repositoryRoot: ctx.cwd }, { slug, markdown });
+		recordEvidence({ commandKind: "finding", workItemId: resolution.workItem.workItemId, slug, result });
+		const path = result?.applied_changes?.find((change) => change.operation === "create_file")?.path;
+		ctx.ui.notify(`Finding recorded for ${resolution.workItem.workItemId}${path ? ` at ${path}` : "."}`, "info");
 	}
 
 	async function orientAssemble(kind, state, promptId, ctx, runtime) {
@@ -324,5 +348,6 @@ export default function (pi) {
 	pi.registerCommand("assemble", { description: "Assemble a Sextant prompt for the active Work Item", handler: (promptId, ctx) => handle("assemble", promptId, ctx) });
 	pi.registerCommand("implement", { description: "Create or restore a Work Item and enter a governed implementation turn", handler: (intent, ctx) => handle("implement", intent, ctx) });
 	pi.registerCommand("audit", { description: "Create or restore a Work Item and enter a read-only governed audit turn", handler: (intent, ctx) => handle("audit", intent, ctx) });
+	pi.registerCommand("finding", { description: "Record concise Markdown through the existing BRFX finding operation", handler: (payload, ctx) => handleFinding(payload, ctx).catch((error) => { mutationPolicy = MUTATION_POLICIES.WORK; recordEvidence({ commandKind: "finding", failure: error instanceof Error ? error.message : String(error) }); ctx.ui.notify(`finding failed; no finding was recorded: ${error instanceof Error ? error.message : String(error)}`, "error"); }) });
 	pi.registerCommand("amend", { description: "Enter the governed amendment workflow when BRFX supports it", handler: (intent, ctx) => handle("amend", intent, ctx) });
 }

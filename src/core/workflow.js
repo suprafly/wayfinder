@@ -1,7 +1,7 @@
 import { createGovernedTask } from "./governed-task.js";
 import { assertPort, PORT_NAMES } from "./ports.js";
 import { verificationWorkflowState } from "./verification.js";
-import { eligibleAuditFindings, findingPersistenceKey, parseAuditCompletion, parseAuditResult } from "./audit-findings.js";
+import { eligibleAuditFindings, findingMarkdown, findingPersistenceKey, parseAuditResult } from "./audit-findings.js";
 
 export function createWayfinderCore({ workContext, architectureContext, agentExecution, verification, evidence }) {
 	assertPort(workContext, ["establish"], PORT_NAMES.WORK_CONTEXT);
@@ -35,8 +35,8 @@ export function createWayfinderCore({ workContext, architectureContext, agentExe
 				status: execution?.execution_status ?? execution?.status ?? "completed",
 				adapter: execution?.adapter ?? task.agentAdapter,
 				completed_at: execution?.completed_at ?? new Date().toISOString(),
-				...(execution?.assistant_text !== undefined ? { assistant_text: execution.assistant_text } : {}),
-				...(execution?.structured_result !== undefined ? { structured_result: execution.structured_result } : {}),
+				...(task.workflowKind !== "audit" && execution?.assistant_text !== undefined ? { assistant_text: execution.assistant_text } : {}),
+				...(task.workflowKind !== "audit" && execution?.structured_result !== undefined ? { structured_result: execution.structured_result } : {}),
 				...(execution?.parse_status !== undefined ? { parse_status: execution.parse_status } : {}),
 			};
 			if (executionState.status !== "completed") {
@@ -52,7 +52,7 @@ export function createWayfinderCore({ workContext, architectureContext, agentExe
 				return { state: incomplete, verification: incomplete.verification, execution: executionState, workflowState: "failed" };
 			}
 			const auditCompletion = task.workflowKind === "audit"
-				? (execution?.structured_result ? parseAuditResult(execution.structured_result) : parseAuditCompletion(execution?.assistant_text ?? execution?.auditResult ?? execution?.output ?? ""))
+				? (execution?.structured_result ? parseAuditResult(execution.structured_result) : parseAuditResult(execution?.assistant_text ?? execution?.auditResult ?? execution?.output ?? ""))
 				: undefined;
 			if (auditCompletion) context.onEvidence?.({ type: "audit-completion-result", workItemId: task.workItem?.workItemId, parseStatus: auditCompletion.status, reason: auditCompletion.reason, verdict: auditCompletion.verdict, rawFindingCount: auditCompletion.rawCandidateCount });
 			let result;
@@ -84,7 +84,7 @@ export function createWayfinderCore({ workContext, architectureContext, agentExe
 					if (already.has(key)) { rejected.push({ candidate: finding, accepted: false, reason: "already persisted" }); continue; }
 					try {
 						if (typeof workContext.recordFinding !== "function") throw new Error("WorkContextPort does not support finding creation");
-						const result = await workContext.recordFinding(task.workItem, finding);
+						const result = await workContext.recordFinding(task.workItem, { ...finding, slug: finding.title, markdown: findingMarkdown(finding) });
 						already.add(key);
 						persisted.push({ finding, key, result });
 						context.onEvidence?.({ type: "audit-finding-recorded", workItemId: task.workItem?.workItemId, finding, result, verificationState: verificationResult.status });
@@ -93,11 +93,12 @@ export function createWayfinderCore({ workContext, architectureContext, agentExe
 						context.onEvidence?.({ type: "audit-finding-persistence-failed", workItemId: task.workItem?.workItemId, finding, error: error.message, verificationState: verificationResult.status });
 					}
 				}
-				auditPersistence = { ...eligible, parseStatus: parsed.status, persisted, persistedKeys: [...already], rejected, finalFindingCount: persisted.length, verificationState: verificationResult.status };
+				auditPersistence = { ...eligible, parseStatus: parsed.status, persisted, persistedKeys: [...already], rejected, finalFindingCount: persisted.length, persistenceFailed: rejected.some((entry) => String(entry.reason).includes("persistence failed")), verificationState: verificationResult.status };
 				context.onEvidence?.({ type: "audit-finding-persistence", workItemId: task.workItem?.workItemId, parseStatus: parsed.status, rawCandidateCount: parsed.rawCandidateCount, acceptedCount: eligible.eligible.length, rejected, finalFindingCount: persisted.length, verificationState: verificationResult.status });
 			}
 			const auditResultIncomplete = task.workflowKind === "audit" && auditPersistence?.parseStatus !== "parsed";
-			const workflowState = verificationResult.status === "failed" ? "verification_failed" : auditResultIncomplete ? "unverified" : verificationWorkflowState(verificationResult);
+			const auditPersistenceFailed = task.workflowKind === "audit" && auditPersistence?.persistenceFailed;
+			const workflowState = verificationResult.status === "failed" ? "verification_failed" : auditPersistenceFailed ? "finding_persistence_failed" : auditResultIncomplete ? "unverified" : verificationWorkflowState(verificationResult);
 			const completed = { ...next, ...(auditPersistence ? { auditPersistence } : {}), ...(auditCompletion ? { auditCompletion } : {}), workflowState, verificationState: verificationResult.status ?? "not_configured" };
 			context.onState?.(completed);
 			context.onEvidence?.({
