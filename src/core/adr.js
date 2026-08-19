@@ -10,8 +10,6 @@ export const ADR_PROPOSAL_STATUSES = Object.freeze([
 	"NO_ADR_WARRANTED",
 	"INSUFFICIENT_EVIDENCE",
 ]);
-export const ADR_APPROVAL_CLASSIFICATIONS = Object.freeze(["NEW_ADR_WARRANTED", "SPECIALIZE_EXISTING", "SUPERSESSION_CANDIDATE"]);
-
 const MAX_ITEMS = 12;
 const MAX_TEXT = 12000;
 
@@ -76,7 +74,7 @@ export function normalizeAdrProposal(raw) {
 		open_questions: list(raw.open_questions),
 	};
 	if (!proposal.reasoning) throw new Error('ADR result is missing required field "reasoning"');
-	if (ADR_APPROVAL_CLASSIFICATIONS.includes(proposal.classification) && (!proposal.title || !proposal.decision_summary)) throw new Error("An ADR-creating proposal requires title and decision_summary");
+	if (!proposal.title || !proposal.decision_summary) throw new Error("An ADR proposal requires title and decision_summary");
 	return proposal;
 }
 
@@ -94,7 +92,7 @@ export function formatAdrProposal(proposal) {
 		proposal.retains.length ? `Retains:\n${proposal.retains.map((item) => `- ${item}`).join("\n")}` : undefined,
 		proposal.evidence.length ? `Evidence:\n${proposal.evidence.map((item) => `- ${item}`).join("\n")}` : undefined,
 		proposal.consequences ? `Consequences: ${proposal.consequences}` : undefined,
-		...(ADR_APPROVAL_CLASSIFICATIONS.includes(proposal.classification) ? ["Explicit approval is required before any ADR is created."] : []),
+		"Explicit approval is required before any ADR is created.",
 	].filter(Boolean).join("\n\n");
 }
 
@@ -107,10 +105,10 @@ export function createAdrProposalWorkflow({ workContext, adrPersistence }) {
 		},
 		async complete(workItem, assistantText) {
 			const proposal = parseAdrProposal(assistantText);
-			return { proposal, proposalFingerprint: proposalFingerprint(proposal), approvalEligible: ADR_APPROVAL_CLASSIFICATIONS.includes(proposal.classification), workItemId: workItem?.workItemId };
+			return { proposal, proposalFingerprint: proposalFingerprint(proposal), workItemId: workItem?.workItemId };
 		},
 		async persistApproved(workItem, proposal) {
-			if (!ADR_APPROVAL_CLASSIFICATIONS.includes(proposal.classification)) throw new Error(`ADR classification ${proposal.classification} is not persistable`);
+			if (!proposal || !ADR_PROPOSAL_STATUSES.includes(proposal.classification)) throw new Error(`ADR classification ${proposal?.classification} is not persistable`);
 			if (typeof adrPersistence !== "function") throw new Error("canonical BRFX ADR persistence is unavailable");
 			return adrPersistence(workItem, proposal);
 		},

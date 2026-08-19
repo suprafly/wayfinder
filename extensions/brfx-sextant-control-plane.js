@@ -210,18 +210,6 @@ export default function (pi) {
 			try {
 				const result = runtime.executionResult ?? extractAuditExecutionResult(event?.messages ?? []);
 				const completed = await referenceStack(runtime.ctx).adr.complete(runtime.state, result.assistant_text ?? "");
-				if (!completed.approvalEligible) {
-					runtime.state = { ...runtime.state, ...completed, status: "completed", workflowState: "complete", approvalState: "not_applicable" };
-					runtime.timing = finishWorkflowTiming(runtime.state.timing, "completed");
-				runtime.state = { ...runtime.state, timing: runtime.timing };
-				restoreAuditTools(runtime);
-				persistState(runtime.state);
-				mutationPolicy = MUTATION_POLICIES.WORK;
-				runtime.ctx.ui.notify(`ADR investigation concluded ${completed.proposal.classification}; no ADR was created.`, "info");
-				runtime.governed = false;
-				if (timingRuntime === runtime) timingRuntime = undefined;
-				return;
-				}
 				runtime.state = { ...runtime.state, ...completed, status: "awaiting_approval", workflowState: "awaiting_approval", approvalState: "pending" };
 				runtime.timing = finishWorkflowTiming(runtime.state.timing, "completed");
 				runtime.state = { ...runtime.state, timing: runtime.timing };
@@ -417,11 +405,11 @@ export default function (pi) {
 
 	function composeAdrInvestigationPrompt(state) {
 		return [
-			"Investigate the architectural intent using the supplied Sextant orientation, repository evidence, and existing ADR authority.",
+			"The human has explicitly requested an ADR proposal. Investigate the architectural intent using the supplied Sextant orientation, repository evidence, and existing ADR authority.",
 			"Classify the request as one of: NEW_ADR_WARRANTED, EXISTING_ADR_GOVERNS, SPECIALIZE_EXISTING, SUPERSESSION_CANDIDATE, CONCEPT_OR_ARCHITECTURE_DOC_INSTEAD, NO_ADR_WARRANTED, INSUFFICIENT_EVIDENCE.",
-			"Return exactly one ADR_PROPOSAL_JSON object with this required shape: {\"classification\":\"<CLASSIFICATION>\",\"reasoning\":\"<concise evidence-backed explanation>\"}. Use the property name classification exactly; do not use type, status, kind, result, or another alias.",
-			"For EXISTING_ADR_GOVERNS, CONCEPT_OR_ARCHITECTURE_DOC_INSTEAD, NO_ADR_WARRANTED, or INSUFFICIENT_EVIDENCE, return only classification and reasoning. For NEW_ADR_WARRANTED, SPECIALIZE_EXISTING, or SUPERSESSION_CANDIDATE, also include the existing semantic proposal fields: title, decision_summary, context, consequences, alternatives, existing_authority, supersedes, retains, evidence, and open_questions.",
-			"An ADR-shaped request does not imply a new ADR is warranted. Prefer EXISTING_ADR_GOVERNS when accepted architectural authority already makes the decision; do not create duplicate authority merely to restate an existing rule.",
+			"Return exactly one ADR_PROPOSAL_JSON object containing classification, reasoning, title, decision_summary, context, consequences, alternatives, existing_authority, supersedes, retains, evidence, and open_questions. Use the property name classification exactly; do not use type, status, kind, result, or another alias.",
+			"Classification is advisory relationship metadata. It must not prevent you from producing the requested proposal. Do not invent novelty merely to justify it. When authority overlaps, explain whether the proposal clarifies, specializes, reaffirms, narrows, relates to, or intentionally duplicates that authority; do not automatically claim supersession.",
+			"Even for NO_ADR_WARRANTED or CONCEPT_OR_ARCHITECTURE_DOC_INSTEAD, draft the best bounded proposal and make the concern prominent. For INSUFFICIENT_EVIDENCE, expose uncertainty and open questions rather than terminating the workflow.",
 			"Do not create, edit, or persist files. Do not choose an ADR number or path.",
 			`Human architectural intent:\n${state.intent}`,
 			"Return a concise investigation and exactly one ADR_PROPOSAL_JSON object using the exact contract above.",
