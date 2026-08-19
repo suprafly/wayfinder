@@ -16,7 +16,9 @@ import {
 import { createWayfinderReferenceStack } from "../src/composition-root.js";
 import { createWayfinderVerificationPort } from "../src/core/verification.js";
 import { extractAuditExecutionResult } from "../src/adapters/pi.js";
-import { formatAdrProposal, proposalFingerprint } from "../src/core/adr.js";
+import { formatAdrProposalWithOptions, proposalFingerprint } from "../src/core/adr.js";
+import { capabilityClassesForTools } from "../src/core/ports.js";
+import { guardRepositoryRead } from "../src/core/repository-context.js";
 import { resolve } from "node:path";
 
 export default function (pi) {
@@ -29,7 +31,9 @@ export default function (pi) {
 	let blockedAuditMutationCount = 0;
 	let blockedAuditMutationKinds = new Set();
 	const MAX_BLOCKED_AUDIT_MUTATIONS = 3;
-	const MUTATION_TOOL_NAMES = new Set(["write", "edit", "patch", "bash"]);
+	const MUTATION_TOOL_NAMES = new Set(["write", "edit", "patch", "bash", "shell", "execute", "exec"]);
+	const INVESTIGATION_FORBIDDEN_TOOL_NAMES = new Set([...MUTATION_TOOL_NAMES, "web", "web_search", "web-search", "web_fetch", "web-fetch", "sextant"]);
+	const INVESTIGATION_UNAVAILABLE_TOOL_NAMES = new Set(["shell", "execute", "exec", "sextant", "web", "web_search", "web-search", "web_fetch", "web-fetch"]);
 	const EXTERNAL_RESEARCH_TOOL_NAMES = new Set(["web_search", "web-search", "web_fetch", "web-fetch", "web"]);
 	const isExternalResearchCapability = (name) => EXTERNAL_RESEARCH_TOOL_NAMES.has(String(name).toLowerCase().replace(/-/g, "_"));
 	installMutationToolOverrides();
@@ -142,7 +146,7 @@ export default function (pi) {
 	const restrictAuditTools = (runtime) => {
 		if (!runtime || !["audit", "adr"].includes(runtime.kind) || typeof pi.getActiveTools !== "function" || typeof pi.setActiveTools !== "function") return;
 		runtime.auditToolNamesBefore = pi.getActiveTools();
-		runtime.auditToolNames = runtime.auditToolNamesBefore.filter((name) => !MUTATION_TOOL_NAMES.has(name) && (["audit", "adr"].includes(runtime.kind) && isExternalResearchCapability(name) ? false : true));
+		runtime.auditToolNames = runtime.auditToolNamesBefore.filter((name) => !INVESTIGATION_FORBIDDEN_TOOL_NAMES.has(String(name).toLowerCase()) && !isExternalResearchCapability(name));
 		pi.setActiveTools(runtime.auditToolNames);
 		runtime.auditToolsRestricted = true;
 	};
@@ -218,7 +222,7 @@ export default function (pi) {
 				persistState(runtime.state);
 				mutationPolicy = MUTATION_POLICIES.WORK;
 				const proposal = completed.proposal;
-				runtime.ctx.ui.notify(`${formatAdrProposal(proposal)}\n\nApprove with /adr approve or reject with /adr reject.`, "info");
+				runtime.ctx.ui.notify(`${formatAdrProposalWithOptions(proposal, { evidenceWarnings: completed.evidenceWarnings })}\n\nApprove with /adr approve or reject with /adr reject.`, "info");
 			} catch (error) {
 				runtime.state = { ...runtime.state, status: "failed", workflowState: "failed", adrProposalError: error.message };
 				persistState(runtime.state);
@@ -263,6 +267,26 @@ export default function (pi) {
 	});
 
 	pi.on("tool_call", async (event, ctx) => {
+		if (timingRuntime?.governed && ["audit", "adr"].includes(timingRuntime.kind) && INVESTIGATION_UNAVAILABLE_TOOL_NAMES.has(String(event.toolName).toLowerCase())) {
+			const reason = `Capability ${event.toolName} is unavailable during read-only ${timingRuntime.kind} investigation.`;
+			recordEvidence({ type: "blocked-unavailable-investigation-capability", workflowKind: timingRuntime.kind, tool: event.toolName, reason });
+			return { block: true, reason };
+		}
+		if (event.toolName === "read" && timingRuntime?.governed && ["audit", "adr"].includes(timingRuntime.kind)) {
+			const knowledge = guardRepositoryRead(timingRuntime.state?.repositoryContext, event.input?.path, timingRuntime.ctx?.cwd ?? ctx?.cwd);
+			if (knowledge.status === "directory") {
+				const children = knowledge.children?.length ? ` Choose a listed child file: ${knowledge.children.join(", ")}.` : " Choose a concrete file path.";
+				const reason = `${knowledge.reason}${children}`;
+				recordEvidence({ type: "blocked-repository-directory-read", workflowKind: timingRuntime.kind, path: knowledge.path, children: knowledge.children ?? [], reason });
+				return { block: true, reason };
+			}
+			if (knowledge.status === "absent-complete") {
+				const children = knowledge.children?.length ? ` Listed children: ${knowledge.children.join(", ")}.` : "";
+				const reason = `${knowledge.reason}${children}`;
+				recordEvidence({ type: "blocked-repository-absent-read", workflowKind: timingRuntime.kind, path: knowledge.path, parent: knowledge.parent, reason });
+				return { block: true, reason };
+			}
+		}
 		if (mutationPolicy === MUTATION_POLICIES.IMPLEMENT) return;
 		const isRepositoryMutation = event.toolName === "write" || event.toolName === "edit" || (event.toolName === "bash" && isMutatingBash(event.input?.command ?? ""));
 		if (!isRepositoryMutation) return;
@@ -347,7 +371,7 @@ export default function (pi) {
 			"Include architectural context, decision, consequences, alternatives, and supported supersession/relationship information.",
 			`You may modify only ${state.adrPath}. Do not modify existing ADRs or any other repository files.`,
 			"",
-			"Approved proposal:", formatAdrProposal(state.proposal),
+			"Approved proposal:", formatAdrProposalWithOptions(state.proposal, { evidenceWarnings: state.evidenceWarnings }),
 			"",
 			"Generated ADR scaffold:", state.adrScaffold,
 		].join("\n");
@@ -446,7 +470,8 @@ alternatives, existing_authority, supersedes, retains, evidence, and open_questi
 			workItem: state,
 			orientation: assembled.state,
 			intent: state.intent,
-			activeCapabilities: typeof pi.getActiveTools === "function" ? pi.getActiveTools().filter((name) => !MUTATION_TOOL_NAMES.has(name) && !(kind === "adr" && isExternalResearchCapability(name))) : [],
+			activeCapabilities: typeof pi.getActiveTools === "function" ? pi.getActiveTools().filter((name) => !(kind === "audit" || kind === "adr" ? INVESTIGATION_FORBIDDEN_TOOL_NAMES.has(String(name).toLowerCase()) || isExternalResearchCapability(name) : false)) : [],
+			activeCapabilityClasses: typeof pi.getActiveTools === "function" ? capabilityClassesForTools(pi.getActiveTools().filter((name) => !(kind === "audit" || kind === "adr" ? INVESTIGATION_FORBIDDEN_TOOL_NAMES.has(String(name).toLowerCase()) || isExternalResearchCapability(name) : false))) : [],
 		});
 		state = { ...assembled.state, repositoryContext: repository, workContext: repository.workContext ?? state.workContext ?? state };
 		persistState(state);

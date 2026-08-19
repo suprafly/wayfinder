@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { classifyRepositoryPath } from "./repository-context.js";
 
 export const ADR_PROPOSAL_MARKER = "ADR_PROPOSAL_JSON";
 export const ADR_PROPOSAL_STATUSES = Object.freeze([
@@ -103,6 +104,10 @@ function text(value) { return typeof value === "string" ? value.trim().slice(0, 
 function list(value) { return Array.isArray(value) ? value.filter((item) => typeof item === "string").map((item) => item.trim().slice(0, MAX_TEXT)).filter(Boolean).slice(0, MAX_ITEMS) : []; }
 
 export function formatAdrProposal(proposal) {
+	return formatAdrProposalWithOptions(proposal);
+}
+
+export function formatAdrProposalWithOptions(proposal, options = {}) {
 	return [
 		`ADR proposal classification: ${proposal.classification}`,
 		`Reasoning: ${proposal.reasoning}`,
@@ -116,8 +121,23 @@ export function formatAdrProposal(proposal) {
 		proposal.evidence.length ? `Evidence:\n${proposal.evidence.map((item) => `- ${item}`).join("\n")}` : undefined,
 		proposal.consequences ? `Consequences: ${proposal.consequences}` : undefined,
 		proposal.open_questions.length ? `Open questions:\n${proposal.open_questions.map((item) => `- ${item}`).join("\n")}` : "Open questions: none",
+		...(options.evidenceWarnings?.length ? [`Evidence warnings:\n${options.evidenceWarnings.map((item) => `- ${item}`).join("\n")}`] : []),
 		"Explicit approval is required before any ADR is created.",
 	].filter(Boolean).join("\n\n");
+}
+
+export function deriveAdrEvidenceWarnings(proposal, repositoryContext) {
+	if (!proposal || !repositoryContext) return [];
+	const universal = Object.values(proposal).filter((value) => typeof value === "string").some((value) => /\b(?:all|every|none|always|throughout the repository|no exceptions)\b/i.test(value));
+	if (!universal) return [];
+	const evidence = new Set(proposal.evidence);
+	const trees = repositoryContext.relevantTrees ?? [];
+	const partialTrees = trees.filter((tree) => tree.manifest === "partial" && [...evidence].some((path) => path === tree.path || path.startsWith(`${tree.path}/`)));
+	const completeTrees = trees.filter((tree) => tree.manifest === "complete" && [...evidence].some((path) => path === tree.path || path.startsWith(`${tree.path}/`)));
+	const completeCoverage = completeTrees.length > 0 && completeTrees.every((tree) => (tree.entries ?? []).filter((entry) => entry.type === "file").every((entry) => evidence.has(`${tree.path}/${entry.name}`)));
+	if (partialTrees.length) return [`Proposal uses repository-wide language, but the relevant ${partialTrees.map((tree) => `${tree.path}/ inventory`).join(", ")} ${partialTrees.length === 1 ? "is" : "are"} partial.`];
+	if (!completeCoverage) return ["Proposal uses repository-wide language, but the cited evidence does not establish a complete relevant repository inventory."];
+	return [];
 }
 
 export function createAdrProposalWorkflow({ workContext, adrPersistence }) {
@@ -129,7 +149,7 @@ export function createAdrProposalWorkflow({ workContext, adrPersistence }) {
 		},
 		async complete(workItem, assistantText) {
 			const proposal = parseAdrProposal(assistantText);
-			return { proposal, proposalFingerprint: proposalFingerprint(proposal), workItemId: workItem?.workItemId };
+			return { proposal, proposalFingerprint: proposalFingerprint(proposal), evidenceWarnings: deriveAdrEvidenceWarnings(proposal, workItem?.repositoryContext), workItemId: workItem?.workItemId };
 		},
 		async persistApproved(workItem, proposal) {
 			if (!proposal || !ADR_PROPOSAL_STATUSES.includes(proposal.classification)) throw new Error(`ADR classification ${proposal?.classification} is not persistable`);

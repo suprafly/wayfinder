@@ -11,8 +11,9 @@ import { createWayfinderVerificationPort } from "../src/core/verification.js";
 import { inspectProseAuditFindings, parseAuditResult, validateAuditResult, eligibleAuditFindings } from "../src/core/audit-findings.js";
 import { extractAuditExecutionResult } from "../src/adapters/pi.js";
 import { createBrfxWorkContext } from "../src/adapters/brfx.js";
-import { createRepositoryContext } from "../src/core/repository-context.js";
-import { ADR_PROPOSAL_MARKER, ADR_PROPOSAL_STATUSES, createAdrProposalWorkflow, formatAdrProposal, normalizeAdrProposal, parseAdrProposal, proposalFingerprint } from "../src/core/adr.js";
+import { capabilityClassesForTools } from "../src/core/ports.js";
+import { classifyRepositoryPath, createRepositoryContext, guardRepositoryRead } from "../src/core/repository-context.js";
+import { ADR_PROPOSAL_MARKER, ADR_PROPOSAL_STATUSES, createAdrProposalWorkflow, deriveAdrEvidenceWarnings, formatAdrProposal, normalizeAdrProposal, parseAdrProposal, proposalFingerprint } from "../src/core/adr.js";
 
 const result = (stdout, code = 0, stderr = "") => ({ stdout, stderr, code });
 const brfxOutput = (id = "WRK-01TEST--bounded") => JSON.stringify({ applied_changes: [{ path: `docs/work/${id}/seed.md`, operation: "create_file" }] });
@@ -458,6 +459,57 @@ test("repository context front-loads bounded topology and identifies directory t
 	} finally { await rm(root, { recursive: true, force: true }); }
 });
 
+test("repository context protects exact realization files and ranks relevant layers before unrelated landmarks", async () => {
+	const root = await mkdtemp(join(tmpdir(), "wayfinder-repository-priority-"));
+	try {
+		for (const path of ["src/lib/actions", "src/lib/projections", "src/lib/transports", "tests/projections", "src/lib/content", "src/lib/publication", "src/lib/adapters/assetStore"]) await mkdir(join(root, path), { recursive: true });
+		for (const path of ["src/lib/actions/a.ts", "src/lib/actions/b.ts", "src/lib/projections/p.ts", "src/lib/transports/t.ts", "tests/projections/p.test.ts", "src/lib/content/unrelated.ts", "src/lib/publication/unrelated.ts", "src/lib/adapters/assetStore/unrelated.ts"]) await writeFile(join(root, path), "export {}\n", "utf8");
+		const context = await createRepositoryContext({ limits: { topLevel: 20, childrenPerDirectory: 2, relevantTrees: 5, maxLines: 30 } }).gather({
+			repositoryRoot: root,
+			intent: "canonical projection ownership",
+			orientation: { directConcepts: [{ realization: ["src/lib/actions/a.ts", "src/lib/actions/b.ts", "src/lib/projections/p.ts", "src/lib/transports/t.ts", "tests/projections/p.test.ts"] }] },
+		});
+		assert.deepEqual(context.exactFiles, ["src/lib/actions/a.ts", "src/lib/actions/b.ts", "src/lib/projections/p.ts", "src/lib/transports/t.ts", "tests/projections/p.test.ts"]);
+		assert.match(context.presentation, /src\/lib\/actions\/a\.ts \[file\]/);
+		const paths = context.relevantTrees.map((tree) => tree.path);
+		assert.ok(paths.includes("src/lib/actions"));
+		assert.ok(paths.includes("src/lib/projections"));
+		assert.ok(paths.includes("src/lib/transports"));
+		assert.ok(paths.indexOf("src/lib/actions") < (paths.indexOf("src/lib/content") === -1 ? Infinity : paths.indexOf("src/lib/content")));
+		assert.ok(paths.indexOf("src/lib/projections") < (paths.indexOf("src/lib/publication") === -1 ? Infinity : paths.indexOf("src/lib/publication")));
+	} finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test("repository path knowledge distinguishes files, directories, complete absence, and partial uncertainty", async () => {
+	const root = await mkdtemp(join(tmpdir(), "wayfinder-repository-knowledge-"));
+	try {
+		await mkdir(join(root, "src/lib/actions"), { recursive: true });
+		await writeFile(join(root, "src/lib/actions/a.ts"), "export {}\n", "utf8");
+		await writeFile(join(root, "src/lib/actions/b.ts"), "export {}\n", "utf8");
+		const complete = await createRepositoryContext({ limits: { relevantTrees: 3, childrenPerDirectory: 10 } }).gather({ repositoryRoot: root, orientation: { realization: ["src/lib/actions/a.ts"] } });
+		assert.equal(classifyRepositoryPath(complete, "src/lib/actions").status, "directory");
+		assert.equal(classifyRepositoryPath(complete, "src/lib/actions/a.ts").status, "file");
+		assert.equal(classifyRepositoryPath(complete, "src/lib/actions/index.ts").status, "absent-complete");
+		assert.equal(guardRepositoryRead(complete, "src/lib/actions").allowed, false);
+		assert.match(guardRepositoryRead(complete, "src/lib/actions").reason, /directory/);
+		assert.equal(guardRepositoryRead(complete, "src/lib/actions/a.ts").allowed, true);
+		assert.match(guardRepositoryRead(complete, "src/lib/actions/index.ts").reason, /complete supplied manifest/);
+		const partial = await createRepositoryContext({ limits: { relevantTrees: 3, childrenPerDirectory: 1 } }).gather({ repositoryRoot: root, orientation: { realization: ["src/lib/actions/a.ts"] } });
+		assert.equal(partial.relevantTrees.find((tree) => tree.path === "src/lib/actions").manifest, "partial");
+		assert.equal(classifyRepositoryPath(partial, "src/lib/actions/index.ts").status, "unknown");
+		assert.equal(guardRepositoryRead(partial, "src/lib/actions/index.ts").allowed, true);
+	} finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test("capability classes and ADR evidence warnings remain provider-neutral and advisory", () => {
+	assert.deepEqual(capabilityClassesForTools(["read", "grep", "write", "bash", "web_search", "sextant"]), ["architecture_query", "external_network", "repository_mutation", "repository_read", "repository_search", "shell_execution"]);
+	const proposal = adrProposal("EXISTING_ADR_GOVERNS", { reasoning: "All actions throughout the repository follow one ownership rule.", evidence: ["src/lib/actions/a.ts"] });
+	const partial = { relevantTrees: [{ path: "src/lib/actions", manifest: "partial", entries: [{ name: "a.ts", type: "file" }] }] };
+	assert.match(deriveAdrEvidenceWarnings(proposal, partial)[0], /partial/i);
+	const complete = { relevantTrees: [{ path: "src/lib/actions", manifest: "complete", entries: [{ name: "a.ts", type: "file" }] }] };
+	assert.deepEqual(deriveAdrEvidenceWarnings(proposal, complete), []);
+});
+
 test("BRFX Work Context is materialized and active control-plane paths stay out of the landmark map", async () => {
 	const root = await mkdtemp(join(tmpdir(), "wayfinder-materialized-work-"));
 	try {
@@ -502,17 +554,23 @@ test("audit capability restriction removes external research but preserves local
 });
 
 test("repository-local ADR removes external research and supplies the exact result contract", async () => {
-	const h = makePi({ activeTools: ["read", "grep", "find", "ls", "web_search", "web_fetch", "web-fetch", "bash", "edit", "write"] });
+	const h = makePi({ activeTools: ["read", "grep", "find", "ls", "web_search", "web_fetch", "web-fetch", "bash", "shell", "execute", "sextant", "edit", "write"] });
 	await loadExtension(h.pi, "adr-result-contract");
 	await h.commands.adr.handler("Determine whether existing authority already governs this decision.", h.ctx());
 	assert.equal(h.activeTools.includes("web_search"), false);
 	assert.equal(h.activeTools.includes("web_fetch"), false);
 	assert.equal(h.activeTools.includes("web-fetch"), false);
+	assert.equal(h.activeTools.includes("bash"), false);
+	assert.equal(h.activeTools.includes("shell"), false);
+	assert.equal(h.activeTools.includes("execute"), false);
+	assert.equal(h.activeTools.includes("sextant"), false);
 	assert.equal(h.activeTools.includes("read"), true);
 	assert.match(h.messages[0], /complete semantic ADR proposal|containing classification/i);
 	assert.match(h.messages[0], /classification/);
 	assert.match(h.messages[0], /EXISTING_ADR_GOVERNS/);
 	assert.match(h.messages[0], /must not prevent|do not invent novelty/i);
+	assert.match(h.messages[0], /failed read|not listed as available|do not call read on a directory/i);
+	assert.doesNotMatch(h.messages[0], /available: (?:bash|execute|sextant|web_search)/i);
 	await h.handlers.agent_end({ messages: [{ role: "assistant", content: `${ADR_PROPOSAL_MARKER}\n${JSON.stringify(adrProposal("EXISTING_ADR_GOVERNS", { reasoning: "Existing authority governs this decision." }))}` }] });
 	await h.handlers.agent_settled({}, h.ctx());
 });
