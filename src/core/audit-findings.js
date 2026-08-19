@@ -8,6 +8,17 @@ export const MAX_LIMITATION_LENGTH = 400;
 export const MAX_EVIDENCE = 12;
 export const MAX_EVIDENCE_LENGTH = 300;
 
+const AUDIT_REPORT_SECTIONS = new Set([
+	"verdict",
+	"findings",
+	"architectural alignment",
+	"architecture assessment",
+	"validation results",
+	"first-path survival",
+	"minimum corrections",
+	"suggested git commit message",
+]);
+
 function reject(candidate, reason) {
 	return { candidate, accepted: false, reason };
 }
@@ -32,26 +43,47 @@ function durableSectionTitle(value) {
 	return title;
 }
 
+function normalizeSectionHeader(value) {
+	return value.replace(/^\s*#{1,6}\s*/, "").replace(/\s*:?[ \t]*$/, "").replace(/[ \t]+/g, " ").trim().toLowerCase();
+}
+
+function isAuditReportSection(value) {
+	return AUDIT_REPORT_SECTIONS.has(normalizeSectionHeader(value));
+}
+
+function proseCandidate(section, report) {
+	const title = section.title.replace(/^\s*\d+[.)][ \t]*/, "").split(/:\s*/, 1)[0].replace(/\s+/g, " ").trim();
+	if (!title) return undefined;
+	const inlineConclusion = section.title.includes(":") ? section.title.slice(section.title.indexOf(":") + 1).trim() : "";
+	const rawBody = `${inlineConclusion} ${report.slice(section.start, section.end)}`.trim();
+	const body = rawBody.replace(/\s+/g, " ").trim();
+	if (!body) return undefined;
+	return { title, conclusion: body.slice(0, MAX_CONCLUSION_LENGTH), evidence: proseEvidence(rawBody), durable: true };
+}
+
+export function inspectProseAuditFindings(source) {
+	const findingsMarker = source.match(/^\s*(?:#{1,6}[ \t]+)?findings[ \t]*:?[ \t]*$/im);
+	if (!findingsMarker) return { findingsSectionFound: false, parsedCandidates: [], durableCandidates: [] };
+	const afterMarker = findingsMarker.index + findingsMarker[0].length;
+	const remainder = source.slice(afterMarker);
+	const boundary = [...remainder.matchAll(/^[ \t]*([^\r\n]+?)[ \t]*$/gm)].find((match) => isAuditReportSection(match[1]) && normalizeSectionHeader(match[1]) !== "findings");
+	const report = remainder.slice(0, boundary?.index ?? remainder.length);
+	const headings = [...report.matchAll(/^#{2,6}[ \t]+([^\r\n]+?)[ \t]*$/gm)];
+	const numbered = [...report.matchAll(/^[ \t]*\d+[.)][ \t]+([^\r\n]+?)[ \t]*$/gm)];
+	const markers = numbered.length > 0 ? numbered : headings;
+	const parsedCandidates = markers.map((marker, index) => proseCandidate({
+		title: marker[1],
+		start: marker.index + marker[0].length,
+		end: markers[index + 1]?.index ?? report.length,
+	}, report)).filter(Boolean);
+	const durableCandidates = parsedCandidates
+		.filter((candidate) => durableSectionTitle(candidate.title) && candidate.evidence.length > 0)
+		.map((candidate) => ({ ...candidate, title: durableSectionTitle(candidate.title) }));
+	return { findingsSectionFound: true, parsedCandidates, durableCandidates };
+}
+
 export function extractProseAuditFindings(source) {
-	const findingsMarker = source.match(/^\s*(?:#{1,6}\s*)?findings\s*:?\s*$/im);
-	if (!findingsMarker) return [];
-	const report = source.slice(findingsMarker.index + findingsMarker[0].length);
-	const headings = [...report.matchAll(/^#{2,6}\s+(.+?)\s*$/gm)];
-	const numbered = headings.length === 0 ? [...report.matchAll(/^\s*\d+[.)]\s+(.+?)\s*$/gm)] : [];
-	const sections = headings.length > 0
-		? headings.map((heading, index) => ({ title: heading[1], start: heading.index + heading[0].length, end: headings[index + 1]?.index ?? report.length }))
-		: numbered.map((heading, index) => ({ title: heading[1], start: heading.index + heading[0].length, end: numbered[index + 1]?.index ?? report.length }));
-	const candidates = [];
-	for (const section of sections) {
-		const title = durableSectionTitle(section.title.split(/:\s*/, 1)[0]);
-		if (!title) continue;
-		const inlineConclusion = section.title.includes(":") ? section.title.slice(section.title.indexOf(":") + 1).trim() : "";
-		const body = `${inlineConclusion} ${report.slice(section.start, section.end)}`.replace(/\s+/g, " ").trim();
-		const evidence = proseEvidence(`${inlineConclusion} ${report.slice(section.start, section.end)}`);
-		if (!body || evidence.length === 0) continue;
-		candidates.push({ title, conclusion: body.slice(0, MAX_CONCLUSION_LENGTH), evidence, durable: true });
-	}
-	return candidates;
+	return inspectProseAuditFindings(source).durableCandidates;
 }
 
 function hasPathEscape(value) {
@@ -65,7 +97,7 @@ export function parseAuditResult(value) {
 	if (typeof source !== "string") return { status: "malformed", reason: "audit result did not contain text or a structured result", candidates: [], rawCandidateCount: 0 };
 	const marker = source.indexOf(AUDIT_FINDINGS_MARKER);
 	if (marker < 0) {
-		const prose = extractProseAuditFindings(source);
+		const prose = inspectProseAuditFindings(source).durableCandidates;
 		if (prose.length > 0) return validateAuditResult({ durableFindingCandidates: prose });
 		return { status: "missing", reason: `missing ${AUDIT_FINDINGS_MARKER} section`, candidates: [], rawCandidateCount: 0 };
 	}

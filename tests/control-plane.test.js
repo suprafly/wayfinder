@@ -8,7 +8,7 @@ import { createGovernedTask } from "../src/core/governed-task.js";
 import { createWayfinderCore } from "../src/core/workflow.js";
 import { createWayfinderReferenceStack } from "../src/composition-root.js";
 import { createWayfinderVerificationPort } from "../src/core/verification.js";
-import { parseAuditResult, validateAuditResult, eligibleAuditFindings } from "../src/core/audit-findings.js";
+import { inspectProseAuditFindings, parseAuditResult, validateAuditResult, eligibleAuditFindings } from "../src/core/audit-findings.js";
 import { extractAuditExecutionResult } from "../src/adapters/pi.js";
 import { createBrfxWorkContext } from "../src/adapters/brfx.js";
 import { ADR_PROPOSAL_MARKER, ADR_PROPOSAL_STATUSES, createAdrProposalWorkflow, normalizeAdrProposal, parseAdrProposal, proposalFingerprint } from "../src/core/adr.js";
@@ -265,6 +265,50 @@ test("settled numbered Findings prose reaches the durable candidate stage", () =
 	assert.equal(parsed.candidates.length, 2);
 	assert.equal(parsed.candidates[0].title, "Clear Ownership");
 	assert.equal(parsed.candidates[1].title, "No Duplicate or Parallel Semantics");
+});
+
+test("real settled audit prose exposes each bounded extraction stage", async () => {
+	const settled = await readFile(new URL("./real-audit-response.txt", import.meta.url), "utf8");
+	const inspected = inspectProseAuditFindings(settled);
+	assert.equal(inspected.findingsSectionFound, true);
+	assert.equal(inspected.parsedCandidates.length, 5);
+	assert.ok(inspected.durableCandidates.length > 0);
+	assert.equal(parseAuditResult(settled).candidates.length, inspected.durableCandidates.length);
+
+	const findingWorkflowCalls = [];
+	const verificationCalls = [];
+	const core = createWayfinderCore({
+		workContext: { establish: async () => ({ workItemId: "WRK-REAL-PROSE", seedPath: "/repo/seed.md" }) },
+		finding: { execute: async (_work, input) => { findingWorkflowCalls.push(input); return { id: `F-${findingWorkflowCalls.length}` }; } },
+		architectureContext: { orient: async () => ({}), assemble: async () => ({ prompt: "prompt" }) },
+		agentExecution: { capabilities: () => ({}), start: async () => ({ status: "completed" }) },
+		verification: createWayfinderVerificationPort(async () => { verificationCalls.push(true); return { status: "completed", overall_result: "PASS", phases: [] }; }),
+		evidence: { record: () => {} },
+	});
+	const task = await core.prepareGovernedTask({ workflowKind: "audit", repositoryRoot: "/repo", intent: "real settled response", mutationPolicy: "audit-read-only" });
+	const completion = await core.completeExecution(task, { status: "completed", assistant_text: settled }, { state: { auditRunId: "RUN-REAL-PROSE" } });
+	assert.ok(findingWorkflowCalls.length > 0);
+	assert.equal(verificationCalls.length, 1);
+	assert.equal(completion.verification.status, "completed");
+	assert.equal(completion.verification.overall_result, "PASS");
+});
+
+test("bounded prose extraction excludes unrelated numbered sections and generic praise", () => {
+	const unrelated = parseAuditResult(`Findings\n\n1. Canonical Ownership: Projection interpretation has one owner.\n   Evidence is established by src/example/projection.ts and corresponding ownership tests.\n\nValidation Results\n\n1. Test coverage passed\n2. Compilation passed\n3. Architecture check passed`);
+	assert.equal(unrelated.candidates.length, 1);
+	const generic = inspectProseAuditFindings("Findings\n\n1. Looks Good: Everything seems nice.");
+	assert.equal(generic.parsedCandidates.length, 1);
+	assert.equal(generic.durableCandidates.length, 0);
+	assert.equal(parseAuditResult("Findings\n\nNo durable findings.").candidates.length, 0);
+});
+
+test("Findings heading normalization stays exact and bounded", () => {
+	for (const heading of ["Findings", "Findings:", "## Findings", "## Findings:", "### Findings", "### Findings:"]) {
+		assert.equal(inspectProseAuditFindings(`${heading}\n\n1. Ownership Boundary: One owner is defined in src/example/owner.ts.`).findingsSectionFound, true, heading);
+	}
+	for (const heading of ["Potential Findings", "Finding Notes", "Findings From Tests"]) {
+		assert.equal(inspectProseAuditFindings(`${heading}\n\n1. Ownership Boundary: One owner is defined in src/example/owner.ts.`).findingsSectionFound, false, heading);
+	}
 });
 
 test("Pi extracts only the final assistant durable finding handoff", () => {
