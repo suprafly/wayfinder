@@ -107,10 +107,15 @@ export function classifyRepositoryPath(context, value, cwd = context?.root) {
 	return { status: "unknown", path };
 }
 
-export function guardRepositoryRead(context, value, cwd = context?.root) {
+export async function guardRepositoryRead(context, value, cwd = context?.root) {
 	const knowledge = classifyRepositoryPath(context, value, cwd);
 	if (knowledge.status === "directory") return { ...knowledge, allowed: false, reason: `Path is a directory, not a readable file: ${knowledge.path}.` };
 	if (knowledge.status === "absent-complete") return { ...knowledge, allowed: false, reason: `Path is not present in the complete supplied manifest for ${knowledge.parent}.` };
+	if (knowledge.status === "unknown" && knowledge.path && context?.root) {
+		try {
+			if ((await stat(join(context.root, knowledge.path))).isDirectory()) return { ...knowledge, status: "directory", allowed: false, children: childrenFor(context, knowledge.path), reason: `Path is a directory, not a readable file: ${knowledge.path}.` };
+		} catch { /* Unknown paths remain safe to pass through for normal repository lookup. */ }
+	}
 	return { ...knowledge, allowed: true };
 }
 

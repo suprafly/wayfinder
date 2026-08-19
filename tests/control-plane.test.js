@@ -490,14 +490,32 @@ test("repository path knowledge distinguishes files, directories, complete absen
 		assert.equal(classifyRepositoryPath(complete, "src/lib/actions").status, "directory");
 		assert.equal(classifyRepositoryPath(complete, "src/lib/actions/a.ts").status, "file");
 		assert.equal(classifyRepositoryPath(complete, "src/lib/actions/index.ts").status, "absent-complete");
-		assert.equal(guardRepositoryRead(complete, "src/lib/actions").allowed, false);
-		assert.match(guardRepositoryRead(complete, "src/lib/actions").reason, /directory/);
-		assert.equal(guardRepositoryRead(complete, "src/lib/actions/a.ts").allowed, true);
-		assert.match(guardRepositoryRead(complete, "src/lib/actions/index.ts").reason, /complete supplied manifest/);
+		assert.equal((await guardRepositoryRead(complete, "src/lib/actions")).allowed, false);
+		assert.match((await guardRepositoryRead(complete, "src/lib/actions")).reason, /directory/);
+		assert.equal((await guardRepositoryRead(complete, "src/lib/actions/a.ts")).allowed, true);
+		assert.match((await guardRepositoryRead(complete, "src/lib/actions/index.ts")).reason, /complete supplied manifest/);
 		const partial = await createRepositoryContext({ limits: { relevantTrees: 3, childrenPerDirectory: 1 } }).gather({ repositoryRoot: root, orientation: { realization: ["src/lib/actions/a.ts"] } });
 		assert.equal(partial.relevantTrees.find((tree) => tree.path === "src/lib/actions").manifest, "partial");
 		assert.equal(classifyRepositoryPath(partial, "src/lib/actions/index.ts").status, "unknown");
-		assert.equal(guardRepositoryRead(partial, "src/lib/actions/index.ts").allowed, true);
+		assert.equal((await guardRepositoryRead(partial, "src/lib/actions/index.ts")).allowed, true);
+	} finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test("repository read boundary guards every known directory before the provider adapter", async () => {
+	const root = await mkdtemp(join(tmpdir(), "wayfinder-read-boundary-"));
+	try {
+		for (const path of ["src/lib/projections", "src/lib/actions"]) await mkdir(join(root, path), { recursive: true });
+		await writeFile(join(root, "src/lib/projections/p.ts"), "export {}\n", "utf8");
+		await writeFile(join(root, "src/lib/actions/a.ts"), "export {}\n", "utf8");
+		const context = await createRepositoryContext({ limits: { relevantTrees: 8 } }).gather({ repositoryRoot: root, orientation: { realization: ["src/lib/projections/p.ts", "src/lib/actions/a.ts"] } });
+		const providerReads = [];
+		const request = async (path) => { const decision = await guardRepositoryRead(context, path, root); if (decision.allowed) providerReads.push(path); return decision; };
+		for (const path of ["src/lib/projections", "src/lib/actions"]) {
+			const result = await request(path);
+			assert.equal(result.allowed, false);
+			assert.match(result.reason, /directory/);
+		}
+		assert.deepEqual(providerReads, []);
 	} finally { await rm(root, { recursive: true, force: true }); }
 });
 
@@ -573,6 +591,31 @@ test("repository-local ADR removes external research and supplies the exact resu
 	assert.doesNotMatch(h.messages[0], /available: (?:bash|execute|sextant|web_search)/i);
 	await h.handlers.agent_end({ messages: [{ role: "assistant", content: `${ADR_PROPOSAL_MARKER}\n${JSON.stringify(adrProposal("EXISTING_ADR_GOVERNS", { reasoning: "Existing authority governs this decision." }))}` }] });
 	await h.handlers.agent_settled({}, h.ctx());
+});
+
+test("ADR parses only at terminal settlement, not intermediate assistant or tool turns", async () => {
+	const h = makePi(); await loadExtension(h.pi, "adr-terminal-settlement-only");
+	await h.commands.adr.handler("Determine the canonical selection owner.", h.ctx());
+	await h.handlers.agent_settled({ messages: [{ role: "assistant", content: "Looking at the project requirements, I need to investigate..." }] });
+	assert.equal(h.notices.some((notice) => /ADR result was not valid JSON/.test(notice)), false);
+	await h.handlers.tool_call({ toolName: "read", input: { path: "src/lib/actions/a.ts" } }, h.ctx());
+	await h.handlers.agent_settled({ messages: [{ role: "assistant", content: "Now I have enough evidence." }] });
+	assert.equal(h.notices.some((notice) => /ADR result was not valid JSON/.test(notice)), false);
+	const proposal = adrProposal("EXISTING_ADR_GOVERNS");
+	await h.handlers.agent_end({ messages: [{ role: "assistant", content: JSON.stringify(proposal) }] }, h.ctx());
+	assert.equal(h.notices.filter((notice) => /Approve with \/adr approve/.test(notice)).length, 1);
+	const pendingCount = h.entries.filter((entry) => entry.data?.activeWorkflow?.approvalState === "pending").length;
+	await h.handlers.agent_settled({ messages: [{ role: "assistant", content: JSON.stringify(proposal) }] }, h.ctx());
+	assert.equal(h.entries.filter((entry) => entry.data?.activeWorkflow?.approvalState === "pending").length, pendingCount);
+});
+
+test("terminal malformed ADR result fails, while intermediate malformed prose does not", async () => {
+	const h = makePi(); await loadExtension(h.pi, "adr-terminal-malformed-result");
+	await h.commands.adr.handler("Investigate an architectural decision.", h.ctx());
+	await h.handlers.agent_settled({ messages: [{ role: "assistant", content: "Looking at the project requirements, I need to investigate..." }] });
+	assert.equal(h.notices.some((notice) => /ADR result was not valid JSON/.test(notice)), false);
+	await h.handlers.agent_end({ messages: [{ role: "assistant", content: "I could not determine the architecture." }] }, h.ctx());
+	assert.match(h.notices.at(-1), /ADR result was not valid JSON/);
 });
 
 test("every governed workflow receives repository context in its compiled message", async () => {

@@ -15,7 +15,7 @@ import {
 } from "../src/control-plane.js";
 import { createWayfinderReferenceStack } from "../src/composition-root.js";
 import { createWayfinderVerificationPort } from "../src/core/verification.js";
-import { extractAuditExecutionResult } from "../src/adapters/pi.js";
+import { extractAuditExecutionResult, extractFinalAssistantText } from "../src/adapters/pi.js";
 import { formatAdrProposalWithOptions, proposalFingerprint } from "../src/core/adr.js";
 import { capabilityClassesForTools } from "../src/core/ports.js";
 import { guardRepositoryRead } from "../src/core/repository-context.js";
@@ -194,10 +194,39 @@ export default function (pi) {
 		});
 		mutationPolicy = MUTATION_POLICIES.WORK;
 	});
+	async function settleAdrInvestigation(runtime, event) {
+		if (!runtime || runtime.finalized) return;
+		runtime.finalized = true;
+		try {
+			const assistantText = extractFinalAssistantText(event?.messages ?? []);
+			const completed = await referenceStack(runtime.ctx).adr.complete(runtime.state, assistantText);
+			runtime.state = { ...runtime.state, ...completed, status: "awaiting_approval", workflowState: "awaiting_approval", approvalState: "pending" };
+			runtime.timing = finishWorkflowTiming(runtime.state.timing, "completed");
+		runtime.state = { ...runtime.state, timing: runtime.timing };
+		restoreAuditTools(runtime);
+			allowedAdrPath = undefined;
+			persistState(runtime.state);
+			mutationPolicy = MUTATION_POLICIES.WORK;
+			const proposal = completed.proposal;
+			runtime.ctx.ui.notify(`${formatAdrProposalWithOptions(proposal, { evidenceWarnings: completed.evidenceWarnings })}\n\nApprove with /adr approve or reject with /adr reject.`, "info");
+		} catch (error) {
+			runtime.state = { ...runtime.state, status: "failed", workflowState: "failed", adrProposalError: error.message };
+			persistState(runtime.state);
+			restoreAuditTools(runtime);
+			finishTiming(runtime, "failed", error.message, false);
+			runtime.ctx.ui.notify(`ADR proposal could not be formed; no ADR was created: ${error.message}`, "error");
+		}
+		runtime.governed = false;
+		if (timingRuntime === runtime) timingRuntime = undefined;
+	}
 	pi.on("agent_end", async (event) => {
 		if (!timingRuntime?.governed || timingRuntime.verificationReportSent) return;
+		if (timingRuntime.kind === "adr" && !timingRuntime.state?.adrAuthoring) {
+			await settleAdrInvestigation(timingRuntime, event);
+			return;
+		}
+		const assistantText = extractFinalAssistantText(event?.messages ?? []);
 		if (timingRuntime.kind === "audit") timingRuntime.executionResult = extractAuditExecutionResult(event?.messages ?? []);
-		else timingRuntime.executionResult = { execution_status: "completed", assistant_text: extractAuditExecutionResult(event?.messages ?? []).assistant_text, parse_status: "not_applicable" };
 	});
 
 	pi.on("agent_start", async () => {
@@ -210,30 +239,7 @@ export default function (pi) {
 			await completeAdrAuthoring(event);
 			return;
 		}
-		if (runtime.kind === "adr") {
-			try {
-				const result = runtime.executionResult ?? extractAuditExecutionResult(event?.messages ?? []);
-				const completed = await referenceStack(runtime.ctx).adr.complete(runtime.state, result.assistant_text ?? "");
-				runtime.state = { ...runtime.state, ...completed, status: "awaiting_approval", workflowState: "awaiting_approval", approvalState: "pending" };
-				runtime.timing = finishWorkflowTiming(runtime.state.timing, "completed");
-				runtime.state = { ...runtime.state, timing: runtime.timing };
-				restoreAuditTools(runtime);
-				allowedAdrPath = undefined;
-				persistState(runtime.state);
-				mutationPolicy = MUTATION_POLICIES.WORK;
-				const proposal = completed.proposal;
-				runtime.ctx.ui.notify(`${formatAdrProposalWithOptions(proposal, { evidenceWarnings: completed.evidenceWarnings })}\n\nApprove with /adr approve or reject with /adr reject.`, "info");
-			} catch (error) {
-				runtime.state = { ...runtime.state, status: "failed", workflowState: "failed", adrProposalError: error.message };
-				persistState(runtime.state);
-				restoreAuditTools(runtime);
-				finishTiming(runtime, "failed", error.message, false);
-				runtime.ctx.ui.notify(`ADR proposal could not be formed; no ADR was created: ${error.message}`, "error");
-			}
-			runtime.governed = false;
-			if (timingRuntime === runtime) timingRuntime = undefined;
-			return;
-		}
+		if (runtime.kind === "adr") return;
 		if (!timingRuntime.verificationReportSent) {
 			timingRuntime.state = updatePhase(timingRuntime, timingRuntime.state, "verification", "start");
 			const completion = await referenceStack(timingRuntime.ctx).core.completeExecution(
@@ -267,13 +273,15 @@ export default function (pi) {
 	});
 
 	pi.on("tool_call", async (event, ctx) => {
-		if (timingRuntime?.governed && ["audit", "adr"].includes(timingRuntime.kind) && INVESTIGATION_UNAVAILABLE_TOOL_NAMES.has(String(event.toolName).toLowerCase())) {
-			const reason = `Capability ${event.toolName} is unavailable during read-only ${timingRuntime.kind} investigation.`;
+		const toolName = String(event.toolName ?? event.name ?? event.tool ?? "").toLowerCase();
+		const toolInput = event.input ?? event.params ?? event.arguments ?? {};
+		if (timingRuntime?.governed && ["audit", "adr"].includes(timingRuntime.kind) && INVESTIGATION_UNAVAILABLE_TOOL_NAMES.has(toolName)) {
+			const reason = `Capability ${toolName} is unavailable during read-only ${timingRuntime.kind} investigation.`;
 			recordEvidence({ type: "blocked-unavailable-investigation-capability", workflowKind: timingRuntime.kind, tool: event.toolName, reason });
 			return { block: true, reason };
 		}
-		if (event.toolName === "read" && timingRuntime?.governed && ["audit", "adr"].includes(timingRuntime.kind)) {
-			const knowledge = guardRepositoryRead(timingRuntime.state?.repositoryContext, event.input?.path, timingRuntime.ctx?.cwd ?? ctx?.cwd);
+		if (["read", "read_file", "filesystem_read"].includes(toolName) && timingRuntime?.governed && ["audit", "adr"].includes(timingRuntime.kind)) {
+			const knowledge = await guardRepositoryRead(timingRuntime.state?.repositoryContext, toolInput.path, timingRuntime.ctx?.cwd ?? ctx?.cwd);
 			if (knowledge.status === "directory") {
 				const children = knowledge.children?.length ? ` Choose a listed child file: ${knowledge.children.join(", ")}.` : " Choose a concrete file path.";
 				const reason = `${knowledge.reason}${children}`;
@@ -288,10 +296,10 @@ export default function (pi) {
 			}
 		}
 		if (mutationPolicy === MUTATION_POLICIES.IMPLEMENT) return;
-		const isRepositoryMutation = event.toolName === "write" || event.toolName === "edit" || (event.toolName === "bash" && isMutatingBash(event.input?.command ?? ""));
+		const isRepositoryMutation = toolName === "write" || toolName === "edit" || (toolName === "bash" && isMutatingBash(toolInput.command ?? ""));
 		if (!isRepositoryMutation) return;
-		if (mutationPolicy === MUTATION_POLICIES.ADR_AUTHORING && (event.toolName === "write" || event.toolName === "edit") && isAllowedAdrTarget(event.input)) return;
-		const blocked = blockedMutation(event.toolName, event.input, ctx);
+		if (mutationPolicy === MUTATION_POLICIES.ADR_AUTHORING && (toolName === "write" || toolName === "edit") && isAllowedAdrTarget(toolInput)) return;
+		const blocked = blockedMutation(toolName, toolInput, ctx);
 		return { block: true, reason: blocked.content[0].text, ...(blocked.terminate ? { terminate: true } : {}) };
 	});
 
