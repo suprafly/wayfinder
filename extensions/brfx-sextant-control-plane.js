@@ -199,33 +199,34 @@ export default function (pi) {
 		if (timingRuntime?.governed) renderTimingStatus();
 	});
 	pi.on("agent_settled", async (event) => {
-		if (!timingRuntime?.governed) return;
-		if (timingRuntime.kind === "adr" && timingRuntime.state?.adrAuthoring) {
+		const runtime = timingRuntime;
+		if (!runtime?.governed) return;
+		if (runtime.kind === "adr" && runtime.state?.adrAuthoring) {
 			await completeAdrAuthoring(event);
 			return;
 		}
-		if (timingRuntime.kind === "adr") {
+		if (runtime.kind === "adr") {
 			try {
-				const result = timingRuntime.executionResult ?? extractAuditExecutionResult(event?.messages ?? []);
-				const completed = await referenceStack(timingRuntime.ctx).adr.complete(timingRuntime.state, result.assistant_text ?? "");
-				timingRuntime.state = { ...timingRuntime.state, ...completed, status: "awaiting_approval", workflowState: "awaiting_approval", approvalState: "pending" };
-				timingRuntime.timing = finishWorkflowTiming(timingRuntime.state.timing, "completed");
-				timingRuntime.state = { ...timingRuntime.state, timing: timingRuntime.timing };
-				restoreAuditTools(timingRuntime);
+				const result = runtime.executionResult ?? extractAuditExecutionResult(event?.messages ?? []);
+				const completed = await referenceStack(runtime.ctx).adr.complete(runtime.state, result.assistant_text ?? "");
+				runtime.state = { ...runtime.state, ...completed, status: "awaiting_approval", workflowState: "awaiting_approval", approvalState: "pending" };
+				runtime.timing = finishWorkflowTiming(runtime.state.timing, "completed");
+				runtime.state = { ...runtime.state, timing: runtime.timing };
+				restoreAuditTools(runtime);
 				allowedAdrPath = undefined;
-				persistState(timingRuntime.state);
+				persistState(runtime.state);
 				mutationPolicy = MUTATION_POLICIES.WORK;
 				const proposal = completed.proposal;
-				timingRuntime.ctx.ui.notify(`${formatAdrProposal(proposal)}\n\nApprove with /adr approve or reject with /adr reject.`, "info");
+				runtime.ctx.ui.notify(`${formatAdrProposal(proposal)}\n\nApprove with /adr approve or reject with /adr reject.`, "info");
 			} catch (error) {
-				timingRuntime.state = { ...timingRuntime.state, status: "failed", workflowState: "failed", adrProposalError: error.message };
-				persistState(timingRuntime.state);
-				restoreAuditTools(timingRuntime);
-				finishTiming(timingRuntime, "failed", error.message, false);
-				timingRuntime.ctx.ui.notify(`ADR proposal could not be formed; no ADR was created: ${error.message}`, "error");
+				runtime.state = { ...runtime.state, status: "failed", workflowState: "failed", adrProposalError: error.message };
+				persistState(runtime.state);
+				restoreAuditTools(runtime);
+				finishTiming(runtime, "failed", error.message, false);
+				runtime.ctx.ui.notify(`ADR proposal could not be formed; no ADR was created: ${error.message}`, "error");
 			}
-			timingRuntime.governed = false;
-			timingRuntime = undefined;
+			runtime.governed = false;
+			if (timingRuntime === runtime) timingRuntime = undefined;
 			return;
 		}
 		if (!timingRuntime.verificationReportSent) {

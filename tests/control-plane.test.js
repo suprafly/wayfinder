@@ -960,6 +960,7 @@ test("ADR proposal parsing is bounded, provider-neutral, and classifies no-ADR o
 	assert.equal(proposal.status, "EXISTING_ADR_GOVERNS");
 	assert.deepEqual(proposal.supersedes, []);
 	assert.equal(proposalFingerprint(proposal).length, 24);
+	assert.equal(Object.hasOwn(normalizeAdrProposal({ status: "NEW_ADR_WARRANTED", title: "Canonical", decision_summary: "Decide", id: "ADR-9999", date: "2099-01-01", status_text: "accepted" }), "id"), false);
 	assert.throws(() => normalizeAdrProposal({ status: "NEW_ADR_WARRANTED" }), /requires title/);
 });
 
@@ -1020,9 +1021,49 @@ test("/adr stops at an explicit approval gate and exposes no mutation tools", as
 	await h.handlers.agent_end({ messages: [{ role: "assistant", content: `${ADR_PROPOSAL_MARKER}\n${JSON.stringify(proposal)}` }] });
 	await h.handlers.agent_settled({}, h.ctx());
 	assert.equal(h.executions.filter((call) => call.args[0] === "adr" && call.args[1] === "new").length, 0);
+	const pending = h.entries.filter((entry) => entry.customType === "brfx-sextant-control-plane-state").at(-1).data.activeWorkflow;
+	assert.deepEqual(pending.proposal, proposal);
+	assert.equal(pending.proposalFingerprint, proposalFingerprint(proposal));
 	assert.match(h.notices.at(-1), /Approve with \/adr approve/);
 	await h.commands.adr.handler("approve", h.ctx());
 	assert.equal(h.executions.filter((call) => call.args[0] === "adr" && call.args[1] === "new").length, 1);
+});
+
+test("ADR settlement captures the exact proposal after the command callback lifetime", async () => {
+	const h = makePi(); await loadExtension(h.pi, "adr-settlement-proposal-capture");
+	await h.commands.adr.handler("Should one canonical boundary govern this architecture?", h.ctx());
+	const proposal = { status: "NEW_ADR_WARRANTED", title: "Canonical boundary", decision_summary: "Use one boundary", context: "Context", existing_authority: [], supersedes: [], retains: [], evidence: ["src/composition-root.js"], consequences: "One owner", alternatives: [], open_questions: [] };
+	await h.handlers.agent_end({ messages: [{ role: "assistant", content: `${ADR_PROPOSAL_MARKER}\n${JSON.stringify(proposal)}` }] });
+	await assert.doesNotReject(() => h.handlers.agent_settled({}, undefined));
+	const state = h.entries.filter((entry) => entry.customType === "brfx-sextant-control-plane-state").at(-1).data;
+	assert.deepEqual(state.activeWorkflow.proposal, { ...proposal });
+	assert.equal(state.activeWorkflow.proposalFingerprint, proposalFingerprint(proposal));
+});
+
+test("ADR settlement proposal errors fail closed without dereferencing cleared runtime context", async () => {
+	const h = makePi(); await loadExtension(h.pi, "adr-settlement-error-context");
+	await h.commands.adr.handler("Investigate an architectural decision", h.ctx());
+	await h.handlers.agent_end({ messages: [{ role: "assistant", content: `${ADR_PROPOSAL_MARKER}\n{malformed}` }] });
+	await assert.doesNotReject(() => h.handlers.agent_settled({}, undefined));
+	const state = h.entries.filter((entry) => entry.customType === "brfx-sextant-control-plane-state").at(-1).data;
+	assert.equal(state.lastCompletedWorkItem, undefined);
+	assert.equal(state.activeWorkflow.status, "failed");
+	assert.match(state.activeWorkflow.adrProposalError, /not valid JSON/);
+});
+
+test("stale ADR proposal fingerprints still fail closed at approval", async () => {
+	const source = makePi(); await loadExtension(source.pi, "adr-stale-source");
+	await source.commands.adr.handler("Investigate an architectural decision", source.ctx());
+	const proposal = { status: "NEW_ADR_WARRANTED", title: "Canonical", decision_summary: "Decide", context: "Context", existing_authority: [], supersedes: [], retains: [], evidence: [], consequences: "Consequences", alternatives: [], open_questions: [] };
+	await source.handlers.agent_end({ messages: [{ role: "assistant", content: `${ADR_PROPOSAL_MARKER}\n${JSON.stringify(proposal)}` }] });
+	await source.handlers.agent_settled({}, source.ctx());
+	const pending = source.entries.filter((entry) => entry.customType === "brfx-sextant-control-plane-state").at(-1).data.activeWorkflow;
+	source.entries.push({ type: "custom", customType: "brfx-sextant-control-plane-state", data: { ...pending, proposalFingerprint: "stale" } });
+	const restored = makePi(); await loadExtension(restored.pi, "adr-stale-restored");
+	await restored.handlers.session_start({}, { sessionManager: { getEntries: () => source.entries } });
+	await restored.commands.adr.handler("approve", restored.ctx());
+	assert.match(restored.notices.at(-1), /stale/i);
+	assert.equal(restored.executions.some((call) => call.args[0] === "adr" && call.args[1] === "new"), false);
 });
 
 test("/adr uses Sextant orientation without prompt assembly and authorizes only the BRFX ADR file", async () => {
