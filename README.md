@@ -1,4 +1,4 @@
-# BRFX/Sextant Pi control plane
+# Wayfinder
 
 ![Wayfinder — deterministic BRFX and Sextant control plane](docs/assets/wayfinder-banner-2026-08-18-1403.png)
 
