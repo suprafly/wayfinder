@@ -11,6 +11,7 @@ import { createWayfinderVerificationPort } from "../src/core/verification.js";
 import { inspectProseAuditFindings, parseAuditResult, validateAuditResult, eligibleAuditFindings } from "../src/core/audit-findings.js";
 import { extractAuditExecutionResult } from "../src/adapters/pi.js";
 import { createBrfxWorkContext } from "../src/adapters/brfx.js";
+import { createRepositoryContext } from "../src/core/repository-context.js";
 import { ADR_PROPOSAL_MARKER, ADR_PROPOSAL_STATUSES, createAdrProposalWorkflow, normalizeAdrProposal, parseAdrProposal, proposalFingerprint } from "../src/core/adr.js";
 
 const result = (stdout, code = 0, stderr = "") => ({ stdout, stderr, code });
@@ -374,6 +375,56 @@ test("audit restoration preserves workflow kind", async () => {
 	await second.commands.audit.handler("audit me", second.ctx());
 	assert.equal(second.executions.filter((x) => x.command === "brfx").length, 0);
 	assert.equal(second.executions.at(-1).args[2], "audit");
+});
+
+test("repository context front-loads bounded topology and identifies directory targets", async () => {
+	const root = await mkdtemp(join(tmpdir(), "wayfinder-repository-context-"));
+	try {
+		await mkdir(join(root, "src/lib/projections"), { recursive: true });
+		await mkdir(join(root, "src/lib/surfaces/editor"), { recursive: true });
+		await mkdir(join(root, "src/lib/transports"), { recursive: true });
+		await mkdir(join(root, "tests/unit/zine-editor/projections"), { recursive: true });
+		await mkdir(join(root, "docs/work"), { recursive: true });
+		await mkdir(join(root, "node_modules/generated"), { recursive: true });
+		await mkdir(join(root, "dist/bundle"), { recursive: true });
+		await writeFile(join(root, "src/lib/transports/selection.ts"), "export {}\n", "utf8");
+		await writeFile(join(root, "package.json"), "{}\n", "utf8");
+		const context = await createRepositoryContext({ limits: { topLevel: 20, childrenPerDirectory: 10, relevantTrees: 10, depth: 2 } }).gather({
+			repositoryRoot: root,
+			workContext: { workItemId: "WRK-TOPOLOGY", seedPath: join(root, "docs/work/seed.md") },
+			orientation: { directConcepts: [{ realization: ["src/lib/projections/**", "src/lib/transports/selection.ts"] }] },
+		});
+		assert.equal(context.workContext.workItemId, "WRK-TOPOLOGY");
+		assert.equal(context.topLevel.find((entry) => entry.name === "src").type, "directory");
+		assert.equal(context.topLevel.find((entry) => entry.name === "package.json").type, "file");
+		assert.equal(context.topLevel.some((entry) => ["node_modules", "dist"].includes(entry.name)), false);
+		const transport = context.relevantTrees.find((tree) => tree.path === "src/lib/transports");
+		assert.equal(transport.entries.find((entry) => entry.name === "selection.ts").type, "file");
+		const surfaces = context.relevantTrees.find((tree) => tree.path === "src/lib");
+		assert.equal(surfaces.entries.find((entry) => entry.name === "surfaces").type, "directory");
+		assert.match(context.presentation, /Do not use external web search/);
+		assert.doesNotMatch(context.presentation, /node_modules|dist/);
+	} finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test("audit capability restriction removes external web search but preserves local read navigation", async () => {
+	const h = makePi({ activeTools: ["read", "grep", "find", "ls", "web_search", "bash", "edit", "write"] });
+	await loadExtension(h.pi, "audit-no-web-search");
+	await h.commands.audit.handler("inspect local repository", h.ctx());
+	assert.equal(h.activeTools.includes("web_search"), false);
+	assert.equal(h.activeTools.includes("read"), true);
+	assert.equal(h.activeTools.includes("grep"), true);
+});
+
+test("every governed workflow receives repository context in its compiled message", async () => {
+	for (const [kind, suffix] of [["audit", "repository-context-audit"], ["implement", "repository-context-implement"], ["adr", "repository-context-adr"]]) {
+		const h = makePi();
+		await loadExtension(h.pi, suffix);
+		await h.commands[kind].handler(`inspect ${kind} repository topology`, h.ctx());
+		assert.match(h.messages[0], /Repository structure/);
+		assert.match(h.messages[0], /Work Context/);
+		assert.match(h.messages[0], /Repository navigation/);
+	}
 });
 
 test("/amend records an amendment through canonical BRFX machinery", async () => {
@@ -877,6 +928,8 @@ test("provider-neutral core prepares and executes a governed task without Pi, BR
 	assert.equal(task.intent, "exact task");
 	assert.equal(task.governingPrompt, "unaltered assembled prompt");
 	assert.equal(task.workItem.workItemId, "WRK-CORE");
+	assert.equal(task.workContext.workItemId, "WRK-CORE");
+	assert.equal(task.repositoryContext.root, "/repo");
 	assert.equal(Object.hasOwn(task, "pi"), false);
 	const execution = await core.execute(task);
 	assert.equal(execution.adapter, "fake");

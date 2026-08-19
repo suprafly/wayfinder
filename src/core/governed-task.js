@@ -8,6 +8,8 @@ export function createGovernedTask(input) {
 		workflowKind: input.workflowKind,
 		repositoryRoot: input.repositoryRoot,
 		workItem: input.workItem ? { ...input.workItem } : undefined,
+		workContext: input.workContext ? { ...input.workContext } : input.repositoryContext?.workContext ? { ...input.repositoryContext.workContext } : undefined,
+		repositoryContext: input.repositoryContext ? { ...input.repositoryContext } : undefined,
 		intent: input.intent,
 		intentFingerprint: input.intentFingerprint,
 		canonicalSeed: input.canonicalSeed,

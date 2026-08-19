@@ -3,6 +3,7 @@ import { access, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promi
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { createGovernedTask } from "./core/governed-task.js";
+import { renderRepositoryContext } from "./core/repository-context.js";
 
 export class ControlPlaneError extends Error {}
 
@@ -641,9 +642,10 @@ export function buildOrientationProjection(intent, direct, related, maxBytes = O
 	return buildArchitecturalOrientationProjection(intent, { directConcepts: direct, relatedConcepts: related }, maxBytes);
 }
 
-export function composeGovernedPrompt(orientationProjection, assembledPrompt) {
+export function composeGovernedPrompt(orientationProjection, assembledPrompt, repositoryContext) {
 	if (!orientationProjection) throw new ControlPlaneError("Cannot start a governed semantic turn without harness-owned architectural orientation.");
-	return `${orientationProjection}\n\n# Governing repository prompt\n\n${assembledPrompt}`;
+	const repositorySection = repositoryContext?.presentation ?? (repositoryContext ? renderRepositoryContext(repositoryContext) : undefined);
+	return `${orientationProjection}${repositorySection ? `\n\n${repositorySection}` : ""}\n\n# Governing repository prompt\n\n${assembledPrompt}`;
 }
 
 export function recoverWorkItem(value, cwd) {
@@ -838,7 +840,7 @@ export async function assemblePrompt(promptId, cwd, runner, state, onState, onEv
 }
 
 export async function transitionToGovernedTurn(prompt, state, transitioner, onState, onEvidence, agentExecution) {
-	const governedPrompt = composeGovernedPrompt(state.orientationProjection, prompt);
+	const governedPrompt = composeGovernedPrompt(state.orientationProjection, prompt, state.repositoryContext);
 	const transitionAt = new Date().toISOString();
 	const governedTask = createGovernedTask({
 		workflowKind: state.workflowKind,
@@ -849,6 +851,8 @@ export async function transitionToGovernedTurn(prompt, state, transitioner, onSt
 		canonicalSeed: state.seedPath,
 		governingPrompt: prompt,
 		architecturalOrientation: { projection: state.orientationProjection, directConceptIds: state.directConceptIds, directArchitectureIds: state.directArchitectureIds, directRuleIds: state.directRuleIds, matchedRuleFamilies: state.matchedRuleFamilies },
+		repositoryContext: state.repositoryContext,
+		workContext: state.workContext ?? state.workItem,
 		mutationPolicy: state.mutationPolicy,
 		verificationPolicy: state.verification,
 		evidenceRefs: [],

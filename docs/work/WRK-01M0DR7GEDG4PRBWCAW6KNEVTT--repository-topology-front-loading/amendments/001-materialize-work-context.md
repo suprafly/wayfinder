@@ -1,0 +1,1 @@
+Every governed task with a resolved BRFX Work Item must receive the bounded materialized Work Context itself. Work Item discovery and interpretation are harness responsibilities, not agent filesystem-discovery responsibilities.

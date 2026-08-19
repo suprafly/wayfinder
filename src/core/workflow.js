@@ -3,19 +3,22 @@ import { assertPort, PORT_NAMES } from "./ports.js";
 import { verificationWorkflowState } from "./verification.js";
 import { eligibleAuditFindings, findingMarkdown, findingPersistenceKey, parseAuditResult } from "./audit-findings.js";
 import { slugifyFindingTitle } from "./finding.js";
+import { createRepositoryContext } from "./repository-context.js";
 
-export function createWayfinderCore({ workContext, finding, architectureContext, agentExecution, verification, evidence }) {
+export function createWayfinderCore({ workContext, finding, architectureContext, agentExecution, verification, evidence, repositoryContext }) {
 	assertPort(workContext, ["establish"], PORT_NAMES.WORK_CONTEXT);
 	assertPort(architectureContext, ["orient", "assemble"], PORT_NAMES.ARCHITECTURE_CONTEXT);
 	assertPort(agentExecution, ["capabilities", "start"], PORT_NAMES.AGENT_EXECUTION);
 	assertPort(verification, ["run"], PORT_NAMES.VERIFICATION);
 	assertPort(evidence, ["record"], PORT_NAMES.EVIDENCE);
+	const repository = repositoryContext ?? createRepositoryContext();
 	const findingWorkflow = finding;
 
 	return {
 		async prepareGovernedTask(input) {
 			const work = await workContext.establish(input);
 			const orientation = await architectureContext.orient({ ...input, work });
+			const materializedRepository = await repository.gather({ repositoryRoot: input.repositoryRoot, workContext: work, workItem: work, orientation });
 			const assembled = await architectureContext.assemble({ ...input, work, orientation });
 			const task = createGovernedTask({
 				...input,
@@ -23,6 +26,7 @@ export function createWayfinderCore({ workContext, finding, architectureContext,
 				canonicalSeed: work?.seedPath ?? input.canonicalSeed,
 				governingPrompt: assembled.prompt,
 				architecturalOrientation: orientation,
+				repositoryContext: materializedRepository,
 				verificationPolicy: input.verificationPolicy ?? assembled.verificationPolicy,
 			});
 			evidence.record({ type: "governed-task-prepared", workflowKind: task.workflowKind, workItemId: task.workItem?.workItemId, agentCapabilities: agentExecution.capabilities() });

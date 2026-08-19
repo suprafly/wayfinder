@@ -30,6 +30,7 @@ export default function (pi) {
 	let blockedAuditMutationKinds = new Set();
 	const MAX_BLOCKED_AUDIT_MUTATIONS = 3;
 	const MUTATION_TOOL_NAMES = new Set(["write", "edit", "patch", "bash"]);
+	const EXTERNAL_RESEARCH_TOOL_NAMES = new Set(["web_search", "web-search", "web"]);
 	installMutationToolOverrides();
 
 	function installMutationToolOverrides() {
@@ -140,7 +141,7 @@ export default function (pi) {
 	const restrictAuditTools = (runtime) => {
 		if (!runtime || !["audit", "adr"].includes(runtime.kind) || typeof pi.getActiveTools !== "function" || typeof pi.setActiveTools !== "function") return;
 		runtime.auditToolNamesBefore = pi.getActiveTools();
-		runtime.auditToolNames = runtime.auditToolNamesBefore.filter((name) => !MUTATION_TOOL_NAMES.has(name));
+		runtime.auditToolNames = runtime.auditToolNamesBefore.filter((name) => !MUTATION_TOOL_NAMES.has(name) && !(runtime.kind === "audit" && EXTERNAL_RESEARCH_TOOL_NAMES.has(name)));
 		pi.setActiveTools(runtime.auditToolNames);
 		runtime.auditToolsRestricted = true;
 	};
@@ -425,10 +426,18 @@ export default function (pi) {
 			persistState(state);
 		}
 		const assembled = await orientAssemble(kind, state, promptId, ctx, runtime);
+		const repository = await referenceStack(ctx).repositoryContext.gather({
+			repositoryRoot: ctx.cwd,
+			workContext: state.workContext ?? state,
+			workItem: state,
+			orientation: assembled.state,
+		});
+		state = { ...assembled.state, repositoryContext: repository, workContext: repository.workContext ?? state.workContext ?? state };
+		persistState(state);
 		restrictAuditTools(runtime);
-		state = updatePhase(runtime, assembled.state, "governed_model_turn", "start");
+		state = updatePhase(runtime, state, "governed_model_turn", "start");
 		const governedPrompt = kind === "adr" ? `${assembled.prompt}\n\n${formatExistingAdrContext(state.existingAdrs)}` : assembled.prompt;
-		state = await transitionToGovernedTurn(governedPrompt, assembled.state, { sendUserMessage: (prompt, options) => pi.sendUserMessage(prompt, options) }, persistState, recordEvidence, referenceStack(ctx).agentExecution);
+		state = await transitionToGovernedTurn(governedPrompt, state, { sendUserMessage: (prompt, options) => pi.sendUserMessage(prompt, options) }, persistState, recordEvidence, referenceStack(ctx).agentExecution);
 		if (runtime) { runtime.state = state; runtime.timing = state.timing; runtime.governed = true; }
 		mutationPolicy = state.mutationPolicy;
 		return state;
