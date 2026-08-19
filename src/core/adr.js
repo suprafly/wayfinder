@@ -32,9 +32,11 @@ export function parseAdrProposal(value) {
 export function normalizeAdrProposal(raw) {
 	if (!raw || typeof raw !== "object") throw new Error("ADR proposal must be an object");
 	const classification = raw.classification;
+	if (classification === undefined) throw new Error('ADR result is missing required field "classification"');
 	if (!ADR_PROPOSAL_STATUSES.includes(classification)) throw new Error(`ADR proposal has unsupported classification: ${classification}`);
 	const proposal = {
 		classification,
+		reasoning: text(raw.reasoning),
 		title: text(raw.title),
 		decision_summary: text(raw.decision_summary),
 		context: text(raw.context),
@@ -46,6 +48,7 @@ export function normalizeAdrProposal(raw) {
 		alternatives: list(raw.alternatives),
 		open_questions: list(raw.open_questions),
 	};
+	if (!proposal.reasoning) throw new Error('ADR result is missing required field "reasoning"');
 	if (ADR_APPROVAL_CLASSIFICATIONS.includes(proposal.classification) && (!proposal.title || !proposal.decision_summary)) throw new Error("An ADR-creating proposal requires title and decision_summary");
 	return proposal;
 }
@@ -56,6 +59,7 @@ function list(value) { return Array.isArray(value) ? value.filter((item) => type
 export function formatAdrProposal(proposal) {
 	return [
 		`ADR proposal classification: ${proposal.classification}`,
+		`Reasoning: ${proposal.reasoning}`,
 		proposal.title ? `Title: ${proposal.title}` : undefined,
 		proposal.decision_summary ? `Decision: ${proposal.decision_summary}` : undefined,
 		proposal.existing_authority.length ? `Existing authority:\n${proposal.existing_authority.map((item) => `- ${item}`).join("\n")}` : "Existing authority: none identified",
@@ -63,7 +67,7 @@ export function formatAdrProposal(proposal) {
 		proposal.retains.length ? `Retains:\n${proposal.retains.map((item) => `- ${item}`).join("\n")}` : undefined,
 		proposal.evidence.length ? `Evidence:\n${proposal.evidence.map((item) => `- ${item}`).join("\n")}` : undefined,
 		proposal.consequences ? `Consequences: ${proposal.consequences}` : undefined,
-		"Explicit approval is required before any ADR is created.",
+		...(ADR_APPROVAL_CLASSIFICATIONS.includes(proposal.classification) ? ["Explicit approval is required before any ADR is created."] : []),
 	].filter(Boolean).join("\n\n");
 }
 

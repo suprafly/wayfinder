@@ -142,7 +142,7 @@ export default function (pi) {
 	const restrictAuditTools = (runtime) => {
 		if (!runtime || !["audit", "adr"].includes(runtime.kind) || typeof pi.getActiveTools !== "function" || typeof pi.setActiveTools !== "function") return;
 		runtime.auditToolNamesBefore = pi.getActiveTools();
-		runtime.auditToolNames = runtime.auditToolNamesBefore.filter((name) => !MUTATION_TOOL_NAMES.has(name) && !(runtime.kind === "audit" && isExternalResearchCapability(name)));
+		runtime.auditToolNames = runtime.auditToolNamesBefore.filter((name) => !MUTATION_TOOL_NAMES.has(name) && (["audit", "adr"].includes(runtime.kind) && isExternalResearchCapability(name) ? false : true));
 		pi.setActiveTools(runtime.auditToolNames);
 		runtime.auditToolsRestricted = true;
 	};
@@ -419,9 +419,12 @@ export default function (pi) {
 		return [
 			"Investigate the architectural intent using the supplied Sextant orientation, repository evidence, and existing ADR authority.",
 			"Classify the request as one of: NEW_ADR_WARRANTED, EXISTING_ADR_GOVERNS, SPECIALIZE_EXISTING, SUPERSESSION_CANDIDATE, CONCEPT_OR_ARCHITECTURE_DOC_INSTEAD, NO_ADR_WARRANTED, INSUFFICIENT_EVIDENCE.",
+			"Return exactly one ADR_PROPOSAL_JSON object with this required shape: {\"classification\":\"<CLASSIFICATION>\",\"reasoning\":\"<concise evidence-backed explanation>\"}. Use the property name classification exactly; do not use type, status, kind, result, or another alias.",
+			"For EXISTING_ADR_GOVERNS, CONCEPT_OR_ARCHITECTURE_DOC_INSTEAD, NO_ADR_WARRANTED, or INSUFFICIENT_EVIDENCE, return only classification and reasoning. For NEW_ADR_WARRANTED, SPECIALIZE_EXISTING, or SUPERSESSION_CANDIDATE, also include the existing semantic proposal fields: title, decision_summary, context, consequences, alternatives, existing_authority, supersedes, retains, evidence, and open_questions.",
+			"An ADR-shaped request does not imply a new ADR is warranted. Prefer EXISTING_ADR_GOVERNS when accepted architectural authority already makes the decision; do not create duplicate authority merely to restate an existing rule.",
 			"Do not create, edit, or persist files. Do not choose an ADR number or path.",
 			`Human architectural intent:\n${state.intent}`,
-			"Return a concise investigation and exactly one ADR_PROPOSAL_JSON object using the established proposal schema.",
+			"Return a concise investigation and exactly one ADR_PROPOSAL_JSON object using the exact contract above.",
 		].join("\n\n");
 	}
 
