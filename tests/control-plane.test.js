@@ -39,7 +39,7 @@ function makePi(options = {}) {
 		pi.registerTool = (tool) => { toolOverrides[tool.name] = tool; };
 		pi.getToolDefinition = (name) => ({ name, parameters: { type: "object" }, execute: async () => { pi.originalToolExecutions = (pi.originalToolExecutions ?? 0) + 1; return { content: [{ type: "text", text: "executed" }] }; } });
 	}
-	return { pi, handlers, commands, entries, executions, notices, statuses, seedContents, toolOverrides, messages: pi.messages, ctx: (cwd = "/repo") => ({ cwd, signal: undefined, ui: { notify: (message) => notices.push(message), ...(options.status ? { setStatus: (_key, value) => statuses.push(value) } : {}) } }) };
+	return { pi, handlers, commands, entries, executions, notices, statuses, seedContents, toolOverrides, messages: pi.messages, ctx: (cwd = "/repo") => ({ cwd, signal: undefined, ...(options.modelContext ?? {}), ui: { notify: (message) => notices.push(message), ...(options.status ? { setStatus: (_key, value) => statuses.push(value) } : {}) } }) };
 }
 
 async function loadExtension(pi, suffix) {
@@ -137,6 +137,28 @@ test("/implement retries after setup failure without a second BRFX Work Item", a
 	assert.equal(h.executions.filter((x) => x.command === "brfx").length, 1); assert.equal(h.messages.length, 1);
 });
 
+test("execution preflight blocks incidental Work Item creation but leaves /work persistence-only", async () => {
+	const modelContext = { model: { provider: "ollama", id: "missing" }, modelRegistry: { getProvider: () => undefined, getProviderAuth: () => undefined } };
+	const h = makePi({ modelContext }); await loadExtension(h.pi, "preflight-ordering");
+	await h.commands.audit.handler("provider unavailable", h.ctx());
+	await h.commands.implement.handler("provider unavailable", h.ctx());
+	assert.equal(h.executions.filter((call) => call.command === "brfx" && call.args[1] === "new").length, 0);
+	assert.match(h.notices.at(-1), /provider.*not ready|provider.*available/i);
+	await h.commands.work.handler("durable intent", h.ctx());
+	assert.equal(h.executions.filter((call) => call.command === "brfx" && call.args[1] === "new").length, 1);
+});
+
+test("/finding and /amend remain provider-independent persistence operations", async () => {
+	const modelContext = { model: { provider: "ollama", id: "missing" }, modelRegistry: { getProvider: () => undefined, getProviderAuth: () => undefined } };
+	const h = makePi({ modelContext }); await loadExtension(h.pi, "persistence-without-provider");
+	await h.commands.work.handler("durable intent", h.ctx());
+	await h.commands.finding.handler("finding-slug\n# Finding", h.ctx());
+	await h.commands.amend.handler("amend-slug\n# Amendment", h.ctx());
+	assert.equal(h.executions.filter((call) => call.command === "brfx" && call.args[1] === "new").length, 1);
+	assert.equal(h.executions.filter((call) => call.command === "brfx" && call.args[1] === "finding").length, 1);
+	assert.equal(h.executions.filter((call) => call.command === "brfx" && call.args[1] === "amend").length, 1);
+});
+
 test("/audit uses audit prompt and remains read-only after transition", async () => {
 	assert.match(await readFile(new URL("../docs/prompts/audit.md", import.meta.url), "utf8"), /no files were changed|no files changed/i);
 	const h = makePi(); await loadExtension(h.pi, "audit"); await h.commands.audit.handler("inspect", h.ctx());
@@ -188,6 +210,7 @@ test("audit records canonical BRFX run provenance before governed execution", as
 	const run = h.executions.find((call) => call.args[1] === "run");
 	assert.equal(run.args[2], "WRK-01TEST");
 	assert.equal(run.args[3], "--role"); assert.equal(run.args[4], "audit");
+	assert.equal(h.entries.find((entry) => entry.data?.type === "brfx-run-command")?.data.result.applied_changes[0].path.includes("runs/"), true);
 });
 
 test("Pi tool overrides block malformed and valid audit edits before built-in execution", async () => {
@@ -330,6 +353,24 @@ test("repository fallback resolves the greatest canonical Work Item ULID", async
 	const latest = await discoverLatestWorkItem("/home/x24/projects/tiger_radio");
 	assert.equal(latest.source, "repository-latest-work-item");
 	assert.match(latest.workItem.workItemId, /^WRK-[A-Za-z0-9]+$/);
+});
+
+test("BRFX inventory is the primary Work Item discovery and inspection authority", async () => {
+	const calls = [];
+	const runner = { run: async (_command, args) => {
+		calls.push(args);
+		if (args[1] === "list") return result("@[{\"id\":\"WRK-01M0ZZZZZZZZZZZZZZZZZZZZZZ\",\"slug\":\"newest\",\"path\":\"docs/work/WRK-01M0ZZZZZZZZZZZZZZZZZZZZZZ--not-the-id\"}]");
+		if (args[1] === "inspect") return result("{\"id\":\"WRK-01M0ZZZZZZZZZZZZZZZZZZZZZZ\",\"path\":\"docs/work/WRK-01M0ZZZZZZZZZZZZZZZZZZZZZZ--not-the-id\",\"status\":\"active\"}");
+		return result("{}");
+	} };
+	const latest = await discoverLatestWorkItem("/repo", runner);
+	assert.equal(latest.workItem.workItemId, "WRK-01M0ZZZZZZZZZZZZZZZZZZZZZZ");
+	assert.match(latest.workItem.workItemDir, /--not-the-id$/);
+	assert.deepEqual(calls[0].slice(0, 2), ["work", "list"]);
+	const context = createBrfxWorkContext(runner);
+	const inspected = await context.inspectWorkItem({ workItemId: latest.workItem.workItemId, repositoryRoot: "/repo" });
+	assert.equal(inspected.workItemId, latest.workItem.workItemId);
+	assert.equal(calls.at(-1)[1], "inspect");
 });
 
 test("/amend uses repository fallback without creating a Work Item", async () => {
@@ -819,8 +860,9 @@ test("verified audit records accepted findings through WorkContext and restorati
 	});
 	const task = await core.prepareGovernedTask({ workflowKind: "audit", repositoryRoot: "/repo", intent: "exact", mutationPolicy: "audit-read-only" });
 	const execution = { status: "completed", structured_result: { durableFindingCandidates: [{ title: "Ownership", conclusion: "One owner is evident.", evidence: ["src/owner.js"], durable: true }] } };
-	const first = await core.completeExecution(task, execution, { state: {} });
+	const first = await core.completeExecution(task, execution, { state: { auditRunId: "RUN-SAME" } });
 	assert.equal(recorded.length, 1); assert.equal(first.state.auditPersistence.finalFindingCount, 1);
+	assert.equal(recorded[0].runId, "RUN-SAME");
 	const second = await core.completeExecution(task, execution, { state: first.state });
 	assert.equal(recorded.length, 1); assert.match(second.state.auditPersistence.rejected.at(-1).reason, /already persisted/);
 });
@@ -839,8 +881,9 @@ test("audit persists multiple durable conclusions independently even when verifi
 		{ title: "First", conclusion: "First conclusion.", evidence: ["src/first.js"], durable: true },
 		{ title: "Second", conclusion: "Second conclusion.", evidence: ["src/second.js"], durable: true },
 	] } };
-	const completion = await core.completeExecution(task, execution, { state: {} });
+	const completion = await core.completeExecution(task, execution, { state: { auditRunId: "RUN-MULTI" } });
 	assert.equal(recorded.length, 2);
+	assert.deepEqual(recorded.map((finding) => finding.runId), ["RUN-MULTI", "RUN-MULTI"]);
 	assert.equal(completion.workflowState, "verification_failed");
 	assert.equal(completion.state.auditPersistence.finalFindingCount, 2);
 });

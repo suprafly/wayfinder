@@ -16,7 +16,15 @@ export function createBrfxWorkContext(runner, callbacks = {}) {
 		async restore(input) { return restoreWork(input.activeWorkflow, input.workflowKind, input.promptId); },
 		async resolveAmend(input) { return resolveAmendWorkItem(input.activeWorkflow, input.lastCompletedWorkItem); },
 		async resolveCurrent(input) { return resolveCurrentWorkItem(input.activeWorkflow, input.lastCompletedWorkItem, input.command ?? "work"); },
-		async discoverLatest(repositoryRoot) { return discoverLatestWorkItem(repositoryRoot); },
+		async detectProject(repositoryRoot) { return ensureBrfxProject(repositoryRoot); },
+		async listWorkItems(repositoryRoot) { return listBrfxWorkItems(runner, repositoryRoot); },
+		async inspectWorkItem(workItem, repositoryRoot = workItem?.repositoryRoot ?? process.cwd()) { return inspectBrfxWorkItem(runner, workItem?.workItemId ?? workItem, repositoryRoot); },
+		async resolveWorkItem(input) { return resolveCanonicalWorkItem(runner, input); },
+		async discoverLatest(repositoryRoot) {
+			if (!(await ensureBrfxProject(repositoryRoot)).detected) return undefined;
+			return discoverLatestWorkItem(repositoryRoot, runner);
+		},
+		async validateWorkItem(workItem) { return validateBrfxWorkItem(runner, workItem?.workItemId ?? workItem, workItem?.repositoryRoot ?? process.cwd(), callbacks); },
 		async validate(workItem) { return validateBrfxState(runner, workItem?.repositoryRoot ?? process.cwd(), callbacks); },
 		async recordRun(workItem, role = "audit") {
 			if (!workItem?.workItemId) throw new Error("BRFX run persistence requires a Work Item ID");
@@ -37,7 +45,7 @@ export function createBrfxWorkContext(runner, callbacks = {}) {
 			try {
 				const file = join(tempRoot, "finding.md");
 				await writeFile(file, finding.markdown ?? findingMarkdown(finding), "utf8");
-				const args = ["work", "finding", workItem.workItemId, finding.slug, "--file", file, "--root", workItem.repositoryRoot ?? process.cwd(), "--format", "json"];
+				const args = ["work", "finding", workItem.workItemId, finding.slug, "--file", file, ...(finding.runId ? ["--run", finding.runId] : []), "--root", workItem.repositoryRoot ?? process.cwd(), "--format", "json"];
 				const result = await runner.run("brfx", args, workItem.repositoryRoot ?? process.cwd());
 				if (result.code !== 0) throw new Error(`BRFX work finding failed (exit ${result.code}): ${result.stderr || result.stdout}`);
 				let parsed;
@@ -64,6 +72,42 @@ export function createBrfxWorkContext(runner, callbacks = {}) {
 			} finally { await rm(tempRoot, { recursive: true, force: true }); }
 		},
 	};
+}
+
+async function runBrfxJson(runner, args, repositoryRoot, label) {
+	const result = await runner.run("brfx", [...args, "--root", repositoryRoot, "--format", "json"], repositoryRoot);
+	if (result.code !== 0) throw new Error(`${label} failed (exit ${result.code}): ${result.stderr || result.stdout}`);
+	return parseBrfxJson(result.stdout.replace(/^@(?=\[|\{)/, ""), label);
+}
+
+async function listBrfxWorkItems(runner, repositoryRoot) {
+	const value = await runBrfxJson(runner, ["work", "list"], repositoryRoot, "BRFX work list");
+	if (!Array.isArray(value)) throw new Error("BRFX work list returned a non-array inventory");
+	return value.map((item) => normalizeWorkItemMetadata(item, repositoryRoot)).filter(Boolean);
+}
+
+async function inspectBrfxWorkItem(runner, workItemId, repositoryRoot) {
+	if (!workItemId) throw new Error("BRFX Work Item inspection requires a canonical Work Item ID");
+	return normalizeWorkItemMetadata(await runBrfxJson(runner, ["work", "inspect", workItemId], repositoryRoot, "BRFX work inspect"), repositoryRoot);
+}
+
+async function validateBrfxWorkItem(runner, workItemId, repositoryRoot, callbacks) {
+	if (!workItemId) throw new Error("BRFX Work Item validation requires a canonical Work Item ID");
+	const result = await runBrfxJson(runner, ["work", "validate", workItemId], repositoryRoot, "BRFX work validate");
+	callbacks.onEvidence?.({ type: "brfx-work-validation", workItemId, repositoryRoot, result });
+	return { ...result, valid: result.final_status === "success" };
+}
+
+function normalizeWorkItemMetadata(item, repositoryRoot) {
+	if (!item || typeof item.id !== "string") return undefined;
+	const workItemDir = typeof item.path === "string" ? join(repositoryRoot, item.path) : undefined;
+	return { ...item, workItemId: item.id, workItemDir, seedPath: workItemDir ? join(workItemDir, "seed.md") : undefined, repositoryRoot };
+}
+
+async function resolveCanonicalWorkItem(runner, input) {
+	const inventory = await listBrfxWorkItems(runner, input.repositoryRoot);
+	const match = inventory.find((item) => item.workItemId === input.workItemId);
+	return match ? { source: "brfx-inventory", workItem: match } : undefined;
 }
 
 async function ensureBrfxProject(repositoryRoot) {

@@ -84,7 +84,7 @@ export function createWayfinderCore({ workContext, architectureContext, agentExe
 					if (already.has(key)) { rejected.push({ candidate: finding, accepted: false, reason: "already persisted" }); continue; }
 					try {
 						if (typeof workContext.recordFinding !== "function") throw new Error("WorkContextPort does not support finding creation");
-						const result = await workContext.recordFinding(task.workItem, { ...finding, slug: finding.title, markdown: findingMarkdown(finding) });
+						const result = await workContext.recordFinding(task.workItem, { ...finding, slug: finding.title, markdown: findingMarkdown(finding), ...(state.auditRunId ? { runId: state.auditRunId } : {}) });
 						already.add(key);
 						persisted.push({ finding, key, result });
 						context.onEvidence?.({ type: "audit-finding-recorded", workItemId: task.workItem?.workItemId, finding, result, verificationState: verificationResult.status });

@@ -28,6 +28,16 @@ export function createPiAgentExecutionPort(pi) {
 	return {
 		name: "pi",
 		capabilities: () => ({ ...capabilities }),
+		async preflight(context = {}) {
+			// Provider-neutral hosts and test doubles may not expose Pi's model context.
+			// A real Pi command context does, so fail closed before durable Work Item creation.
+			if (context.model === undefined && context.modelRegistry === undefined) return { ready: true, reason: "model context unavailable" };
+			const model = context.model;
+			if (!model?.provider || !model?.id) throw new Error("Pi execution provider/model is not ready");
+			if (typeof context.modelRegistry?.getProvider === "function" && !context.modelRegistry.getProvider(model.provider)) throw new Error(`Pi provider ${model.provider} is not available`);
+			if (typeof context.modelRegistry?.getProviderAuth === "function" && !(await context.modelRegistry.getProviderAuth(model.provider))) throw new Error(`Pi provider ${model.provider} has no resolved authentication`);
+			return { ready: true, provider: model.provider, model: model.id };
+		},
 		async start(task) {
 			return pi.sendUserMessage(task.governingMessage ?? task.governingPrompt, { deliverAs: "followUp", expandPromptTemplates: false });
 		},

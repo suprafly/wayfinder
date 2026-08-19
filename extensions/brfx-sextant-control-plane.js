@@ -231,9 +231,11 @@ export default function (pi) {
 		if (kind === "audit" && !state.auditRunRecorded) {
 			const workContext = referenceStack(ctx).workContext;
 			if (typeof workContext.recordRun !== "function") throw new ControlPlaneError("BRFX audit provenance is unavailable; audit remains closed.");
-			await workContext.recordRun({ ...state, repositoryRoot: ctx.cwd }, "audit");
+			const run = await workContext.recordRun({ ...state, repositoryRoot: ctx.cwd }, "audit");
 			if (state.brfxProject?.detected && typeof workContext.validate === "function") await workContext.validate({ ...state, repositoryRoot: ctx.cwd });
-			state = { ...state, auditRunRecorded: true };
+			const runId = run?.run_id ?? run?.runId ?? run?.id ?? run?.applied_changes?.find((change) => /\/runs\/[^/]+\.yml$/.test(change.path ?? ""))?.path?.match(/\/runs\/([^/]+)\.yml$/)?.[1];
+			if (!runId && state.brfxProject?.detected) throw new ControlPlaneError("BRFX audit run did not return a canonical RUN-ID");
+			state = { ...state, auditRunRecorded: true, ...(runId ? { auditRunId: runId } : {}) };
 			persistState(state);
 		}
 		persistTimedState(runtime, state);
@@ -290,6 +292,10 @@ export default function (pi) {
 		mutationPolicy = MUTATION_POLICIES.WORK;
 		const runtime = startTiming(kind, ctx, activeWorkflow?.workflowKind === kind && activeWorkflow.timing?.status === "active" ? activeWorkflow.timing : undefined);
 		try {
+			if (kind === "implement" || kind === "audit") {
+				const agentExecution = referenceStack(ctx).agentExecution;
+				if (typeof agentExecution.preflight === "function") await agentExecution.preflight(ctx);
+			}
 			if (kind === "amend") {
 				const lines = String(intent ?? "").split(/\r?\n/);
 				const slug = (lines.length > 1 ? lines.shift() : intent)?.trim();

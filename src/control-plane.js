@@ -133,7 +133,21 @@ export function resolveCurrentWorkItem(activeWorkflow, lastCompletedWorkItem, co
 	throw new ControlPlaneError(`/${command} could not resolve an associated BRFX Work Item; no active or completed Work Item is available.`);
 }
 
-export async function discoverLatestWorkItem(cwd) {
+export async function discoverLatestWorkItem(cwd, runner) {
+	if (runner?.run) {
+		const result = await runner.run("brfx", ["work", "list", "--root", cwd, "--format", "json"], cwd);
+		if (result.code !== 0) throw new ControlPlaneError(`BRFX Work Item inventory failed (exit ${result.code}): ${result.stderr || result.stdout}`);
+		let value;
+		try { value = JSON.parse(result.stdout.replace(/^@(?=\[)/, "")); } catch { throw new ControlPlaneError("BRFX Work Item inventory returned non-JSON output"); }
+		if (!Array.isArray(value)) return discoverLatestWorkItem(cwd);
+		const candidates = value.filter((item) => item && typeof item.id === "string" && /^WRK-[A-Za-z0-9]{26}$/.test(item.id)).map((item) => {
+			const workItemDir = typeof item.path === "string" ? resolve(cwd, item.path) : undefined;
+			return { workItemId: item.id, workItemDir, seedPath: workItemDir ? resolve(workItemDir, "seed.md") : undefined, repositoryRoot: cwd, metadata: item };
+		});
+		const selected = candidates.sort((left, right) => right.workItemId.localeCompare(left.workItemId)).at(0);
+		return selected ? { source: "repository-latest-brfx-inventory", workItem: selected } : undefined;
+	}
+	// Compatibility fallback for callers with no BRFX runner. Normal adapter resolution supplies one.
 	let entries;
 	try { entries = await readdir(resolve(cwd, "docs/work"), { withFileTypes: true }); } catch { return undefined; }
 	const candidates = entries
@@ -603,6 +617,10 @@ export function composeGovernedPrompt(orientationProjection, assembledPrompt) {
 }
 
 export function recoverWorkItem(value, cwd) {
+	if (typeof value?.id === "string" && /^WRK-[A-Za-z0-9]+$/.test(value.id)) {
+		const workItemDir = typeof value.path === "string" ? resolve(cwd, value.path) : undefined;
+		return { workItemId: value.id, workItemDir, seedPath: workItemDir ? resolve(workItemDir, "seed.md") : undefined };
+	}
 	const change = (value.applied_changes ?? []).find((item) => typeof item.path === "string" && /^docs\/work\/WRK-[A-Za-z0-9-]+?(?:--[^/]+)?\/seed\.md$/.test(item.path));
 	if (!change) throw new ControlPlaneError("BRFX output did not identify a canonical Work Item seed");
 	const match = change.path.match(/^docs\/work\/(WRK-[A-Za-z0-9-]+?)(?:--[^/]+)?\/seed\.md$/);
