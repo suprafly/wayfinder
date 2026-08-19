@@ -72,6 +72,7 @@ export function createWayfinderCore({ workContext, finding, architectureContext,
 				const parsed = auditCompletion ?? { status: "missing", reason: "audit completion result was not provided", candidates: [], rawCandidateCount: 0 };
 				const eligible = eligibleAuditFindings(parsed, verificationResult);
 				const persisted = [];
+				let findingWorkflowCalls = 0;
 				const rejected = [...(parsed.rejected ?? [])];
 				const already = new Set(state.auditPersistence?.persistedKeys ?? []);
 				for (const candidate of eligible.eligible) {
@@ -79,6 +80,7 @@ export function createWayfinderCore({ workContext, finding, architectureContext,
 					if (already.has(key)) { rejected.push({ candidate, accepted: false, reason: "already persisted" }); continue; }
 					try {
 						if (!findingWorkflow?.execute) throw new Error("FindingWorkflow is unavailable");
+						findingWorkflowCalls += 1;
 						const result = await findingWorkflow.execute(task.workItem, { ...candidate, slug: candidate.slug ?? slugifyFindingTitle(candidate.title), markdown: findingMarkdown(candidate), ...(state.auditRunId ? { runId: state.auditRunId } : {}) });
 						already.add(key);
 						persisted.push({ finding: candidate, key, result });
@@ -96,7 +98,7 @@ export function createWayfinderCore({ workContext, finding, architectureContext,
 						rejected.push({ accepted: false, reason: `BRFX control-plane validation failed: ${error.message}` });
 					}
 				}
-				auditPersistence = { ...eligible, parseStatus: parsed.status, persisted, persistedKeys: [...already], rejected, finalFindingCount: persisted.length, persistenceFailed: rejected.some((entry) => /persistence failed|validation failed/.test(String(entry.reason))), verificationState: verificationResult.status };
+				auditPersistence = { ...eligible, parseStatus: parsed.status, persisted, findingWorkflowCalls, persistedKeys: [...already], rejected, finalFindingCount: persisted.length, persistenceFailed: rejected.some((entry) => /persistence failed|validation failed/.test(String(entry.reason))), verificationState: verificationResult.status };
 				context.onEvidence?.({ type: "audit-finding-persistence", workItemId: task.workItem?.workItemId, parseStatus: parsed.status, rawCandidateCount: parsed.rawCandidateCount, acceptedCount: eligible.eligible.length, rejected, finalFindingCount: persisted.length, verificationState: verificationResult.status });
 			}
 			const auditResultIncomplete = task.workflowKind === "audit" && auditPersistence?.parseStatus === "malformed";

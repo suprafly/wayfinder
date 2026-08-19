@@ -294,6 +294,39 @@ test("real settled audit prose exposes each bounded extraction stage", async () 
 	assert.equal(completion.verification.overall_result, "PASS");
 });
 
+test("Audit Findings heading report reaches FindingWorkflow with extraction diagnostics", async () => {
+	const settled = await readFile(new URL("./real-audit-findings-response.txt", import.meta.url), "utf8");
+	const inspected = inspectProseAuditFindings(settled);
+	assert.ok(inspected.recognizedFindingsSections >= 1);
+	assert.ok(inspected.parsedCandidateCount > 0);
+	assert.ok(inspected.deduplicatedCandidateCount > 0);
+	assert.ok(inspected.durableCandidateCount > 0);
+	const calls = [];
+	const core = createWayfinderCore({
+		workContext: { establish: async () => ({ workItemId: "WRK-AUDIT-SHAPE", seedPath: "/repo/seed.md" }) },
+		finding: { execute: async (_work, input) => { calls.push(input); return { id: `F-${calls.length}` }; } },
+		architectureContext: { orient: async () => ({}), assemble: async () => ({ prompt: "prompt" }) },
+		agentExecution: { capabilities: () => ({}), start: async () => ({ status: "completed" }) },
+		verification: createWayfinderVerificationPort(async () => ({ status: "completed", overall_result: "PASS", phases: [] })),
+		evidence: { record: () => {} },
+	});
+	const task = await core.prepareGovernedTask({ workflowKind: "audit", repositoryRoot: "/repo", intent: "real heading report", mutationPolicy: "audit-read-only" });
+	const completion = await core.completeExecution(task, { status: "completed", assistant_text: settled }, { state: { auditRunId: "RUN-AUDIT-SHAPE" } });
+	assert.ok(calls.length > 0);
+	assert.equal(completion.state.auditPersistence.findingWorkflowCalls, calls.length);
+	assert.equal(completion.state.auditPersistence.finalFindingCount, calls.length);
+});
+
+test("repeated Audit Findings reports deduplicate durable conclusions", () => {
+	const report = `Audit Findings\n\n### Canonical Ownership\n\nPASS\n\nProjection interpretation is owned by src/example/projection.ts while transport normalization remains in src/example/transport.ts. Corresponding tests establish the boundary.\n\nAudit Findings\n\n### Canonical Ownership\n\nPASS\n\nProjection interpretation is owned by src/example/projection.ts while transport normalization remains in src/example/transport.ts. Corresponding tests establish the boundary.`;
+	const inspected = inspectProseAuditFindings(report);
+	assert.equal(inspected.recognizedFindingsSections, 2);
+	assert.equal(inspected.parsedCandidateCount, 2);
+	assert.equal(inspected.deduplicatedCandidateCount, 1);
+	assert.equal(inspected.durableCandidateCount, 1);
+	assert.equal(parseAuditResult(report).candidates.length, 1);
+});
+
 test("bounded prose extraction excludes unrelated numbered sections and generic praise", () => {
 	const unrelated = parseAuditResult(`Findings\n\n1. Canonical Ownership: Projection interpretation has one owner.\n   Evidence is established by src/example/projection.ts and corresponding ownership tests.\n\nValidation Results\n\n1. Test coverage passed\n2. Compilation passed\n3. Architecture check passed`);
 	assert.equal(unrelated.candidates.length, 1);
@@ -304,7 +337,7 @@ test("bounded prose extraction excludes unrelated numbered sections and generic 
 });
 
 test("Findings heading normalization stays exact and bounded", () => {
-	for (const heading of ["Findings", "Findings:", "## Findings", "## Findings:", "### Findings", "### Findings:"]) {
+	for (const heading of ["Findings", "Findings:", "Audit Findings", "Audit Findings:", "## Findings", "## Findings:", "## Audit Findings", "## Audit Findings:", "### Findings", "### Findings:", "### Audit Findings", "### Audit Findings:"]) {
 		assert.equal(inspectProseAuditFindings(`${heading}\n\n1. Ownership Boundary: One owner is defined in src/example/owner.ts.`).findingsSectionFound, true, heading);
 	}
 	for (const heading of ["Potential Findings", "Finding Notes", "Findings From Tests"]) {

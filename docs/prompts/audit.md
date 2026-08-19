@@ -25,6 +25,18 @@ Do not edit, write, delete, rename, format, generate, or otherwise mutate reposi
 
 At completion, return any compact evidence-backed conclusions that are durable enough for the associated Work Item. Do not create, edit, or persist files; Wayfinder owns finding persistence. If the existing structured handoff is available, include a bounded `DURABLE_FINDINGS_JSON` section in the final response using this convention:
 
+Report durable conclusions under a top-level `Findings` section. Preferred form:
+
+```text
+Findings
+
+### <Finding title>
+
+<compact conclusion with concrete file/test evidence and implication>
+```
+
+If there are no durable conclusions, write `Findings` followed by `No durable findings.` Wayfinder tolerates the established bounded Markdown variants, but does not persist findings from unrelated report sections.
+
 `DURABLE_FINDINGS_JSON`
 `[{"title":"...","conclusion":"...","evidence":["path/to/file"],"durable":true}]`
 
