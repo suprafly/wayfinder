@@ -3,13 +3,14 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { analyzeDirectRules, buildOrientationProjection, buildArchitecturalOrientationProjection, composeGovernedPrompt, createWorkflowTiming, deriveRuleFamilyCandidates, discoverLatestWorkItem, discoverSextantConfig, discoverVerificationConfig, elapsedForTiming, finishWorkflowTiming, formatElapsed, formatVerificationResults, isMutatingBash, isUnsafeVerificationCommand, orientWithSextant, parseOrientationInventory, resolveAmendWorkItem, restoreControlPlaneState, runVerification, selectDirectArchitectures, selectDirectConcepts, selectDirectRules, selectRuleFamilies, transitionToGovernedTurn, updateWorkflowPhase } from "../src/control-plane.js";
+import { analyzeDirectRules, buildOrientationProjection, buildArchitecturalOrientationProjection, composeGovernedPrompt, createWorkflowTiming, deriveRuleFamilyCandidates, discoverLatestWorkItem, discoverSextantConfig, discoverVerificationConfig, elapsedForTiming, finishWorkflowTiming, formatElapsed, formatVerificationResults, isMutatingBash, isUnsafeVerificationCommand, orientWithSextant, parseOrientationInventory, recoverWorkItem, resolveAmendWorkItem, restoreControlPlaneState, runVerification, selectDirectArchitectures, selectDirectConcepts, selectDirectRules, selectRuleFamilies, transitionToGovernedTurn, updateWorkflowPhase } from "../src/control-plane.js";
 import { createGovernedTask } from "../src/core/governed-task.js";
 import { createWayfinderCore } from "../src/core/workflow.js";
 import { createWayfinderReferenceStack } from "../src/composition-root.js";
 import { createWayfinderVerificationPort } from "../src/core/verification.js";
 import { parseAuditResult, validateAuditResult, eligibleAuditFindings } from "../src/core/audit-findings.js";
 import { extractAuditExecutionResult } from "../src/adapters/pi.js";
+import { createBrfxWorkContext } from "../src/adapters/brfx.js";
 
 const result = (stdout, code = 0, stderr = "") => ({ stdout, stderr, code });
 const brfxOutput = (id = "WRK-01TEST--bounded") => JSON.stringify({ applied_changes: [{ path: `docs/work/${id}/seed.md`, operation: "create_file" }] });
@@ -54,7 +55,28 @@ test("/work creates a Work Item, preserves exact intent, and stays read-only", a
 	assert.equal(h.seedContents[0], intent);
 	assert.equal(h.executions.filter((x) => x.command === "sextant").length, 0);
 	assert.equal((await h.handlers.tool_call({ toolName: "write", input: {} })).block, true);
-	assert.equal(h.entries.find((x) => x.customType === "brfx-sextant-control-plane-state").data.workItemId, "WRK-01TEST--bounded");
+	assert.equal(h.entries.find((x) => x.customType === "brfx-sextant-control-plane-state").data.workItemId, "WRK-01TEST");
+});
+
+test("BRFX Work Item paths resolve to canonical IDs for run, finding, and amendment", async () => {
+	const canonicalId = "WRK-01ABCDEF0123456789ABCDEF01";
+	const recovered = recoverWorkItem({ applied_changes: [{ path: `docs/work/${canonicalId}--selection-projection-audit/seed.md` }] }, "/repo");
+	assert.equal(recovered.workItemId, canonicalId);
+	assert.match(recovered.workItemDir, new RegExp(`${canonicalId}--selection-projection-audit$`));
+	const calls = [];
+	const context = createBrfxWorkContext({ run: async (command, args) => {
+		calls.push({ command, args });
+		return result(JSON.stringify({ applied_changes: [] }));
+	} });
+	const workItem = { ...recovered, repositoryRoot: "/repo" };
+	await context.recordRun(workItem);
+	await context.recordFinding(workItem, { slug: "durable-conclusion", markdown: "# Conclusion\n\nEvidence-backed." });
+	await context.recordAmendment(workItem, { slug: "clarify-scope", markdown: "# Amendment\n\nClarified." });
+	assert.deepEqual(calls.map(({ args }) => [args[0], args[1], args[2]]), [
+		["work", "run", canonicalId],
+		["work", "finding", canonicalId],
+		["work", "amend", canonicalId],
+	]);
 });
 
 test("/work retries reuse unresolved Work Item and reject conflicting intent", async () => {
@@ -144,7 +166,7 @@ test("/finding requires an existing Work Item and delegates raw Markdown to BRFX
 	await h.commands.work.handler("inspect projection", h.ctx());
 	await h.commands.finding.handler("Projection Finding\n# Projection\n\n## Finding\n\nCanonical owner.", h.ctx());
 	const findingCall = h.executions.find((call) => call.args[1] === "finding");
-	assert.equal(findingCall.args[2], "WRK-01TEST--bounded");
+	assert.equal(findingCall.args[2], "WRK-01TEST");
 	assert.equal(findingCall.args[3], "Projection Finding");
 	assert.equal(h.seedContents.at(-1), "# Projection\n\n## Finding\n\nCanonical owner.");
 	assert.match(h.notices.at(-1), /Finding recorded/);
@@ -164,7 +186,7 @@ test("/finding fails closed when BRFX persistence fails", async () => {
 test("audit records canonical BRFX run provenance before governed execution", async () => {
 	const h = makePi(); await loadExtension(h.pi, "audit-run-provenance"); await h.commands.audit.handler("inspect", h.ctx());
 	const run = h.executions.find((call) => call.args[1] === "run");
-	assert.equal(run.args[2], "WRK-01TEST--bounded");
+	assert.equal(run.args[2], "WRK-01TEST");
 	assert.equal(run.args[3], "--role"); assert.equal(run.args[4], "audit");
 });
 
@@ -252,7 +274,7 @@ test("/amend records an amendment through canonical BRFX machinery", async () =>
 	assert.match(h.notices.at(-1), /Amendment recorded/);
 	assert.equal(h.executions.filter((x) => x.command === "brfx" && x.args[1] === "new").length, 1);
 	assert.equal(h.executions.filter((x) => x.command === "brfx" && x.args[1] === "amend").length, 1);
-	assert.equal(h.executions.find((x) => x.args[1] === "amend").args[2], "WRK-01TEST--bounded");
+	assert.equal(h.executions.find((x) => x.args[1] === "amend").args[2], "WRK-01TEST");
 });
 
 test("completed implementation remains the implicit /amend target without creating another Work Item", async () => {

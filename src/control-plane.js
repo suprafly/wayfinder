@@ -602,10 +602,10 @@ export function composeGovernedPrompt(orientationProjection, assembledPrompt) {
 	return `${orientationProjection}\n\n# Governing repository prompt\n\n${assembledPrompt}`;
 }
 
-function recoverWorkItem(value, cwd) {
-	const change = (value.applied_changes ?? []).find((item) => typeof item.path === "string" && /^docs\/work\/WRK-[^/]+\/seed\.md$/.test(item.path));
+export function recoverWorkItem(value, cwd) {
+	const change = (value.applied_changes ?? []).find((item) => typeof item.path === "string" && /^docs\/work\/WRK-[A-Za-z0-9-]+?(?:--[^/]+)?\/seed\.md$/.test(item.path));
 	if (!change) throw new ControlPlaneError("BRFX output did not identify a canonical Work Item seed");
-	const match = change.path.match(/^docs\/work\/(WRK-[^/]+)\/seed\.md$/);
+	const match = change.path.match(/^docs\/work\/(WRK-[A-Za-z0-9-]+?)(?:--[^/]+)?\/seed\.md$/);
 	const seedPath = resolve(cwd, change.path);
 	return { workItemId: match[1], workItemDir: dirname(seedPath), seedPath };
 }
