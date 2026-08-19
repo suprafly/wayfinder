@@ -17,11 +17,13 @@ import { createWayfinderReferenceStack } from "../src/composition-root.js";
 import { createWayfinderVerificationPort } from "../src/core/verification.js";
 import { extractAuditExecutionResult } from "../src/adapters/pi.js";
 import { formatAdrProposal, proposalFingerprint } from "../src/core/adr.js";
+import { resolve } from "node:path";
 
 export default function (pi) {
 	let activeWorkflow;
 	let lastCompletedWorkItem;
 	let mutationPolicy = MUTATION_POLICIES.WORK;
+	let allowedAdrPath;
 	let timingRuntime;
 	const blockedAuditWrites = new Map();
 	let blockedAuditMutationCount = 0;
@@ -39,8 +41,8 @@ export default function (pi) {
 				...original,
 				parameters: { type: "object", additionalProperties: true },
 				async execute(toolCallId, params, signal, onUpdate, ctx) {
-					if (mutationPolicy !== MUTATION_POLICIES.IMPLEMENT) return blockedMutation(toolName, params);
-					return original.execute(toolCallId, params, signal, onUpdate, ctx);
+					if (mutationPolicy === MUTATION_POLICIES.IMPLEMENT || (mutationPolicy === MUTATION_POLICIES.ADR_AUTHORING && isAllowedAdrTarget(params))) return original.execute(toolCallId, params, signal, onUpdate, ctx);
+					return blockedMutation(toolName, params);
 				},
 			});
 		}
@@ -76,6 +78,12 @@ export default function (pi) {
 
 	function safeMutationTarget(input) {
 		return typeof input?.path === "string" && input.path.length <= 300 ? input.path : undefined;
+	}
+
+	function isAllowedAdrTarget(input) {
+		if (mutationPolicy !== MUTATION_POLICIES.ADR_AUTHORING || !allowedAdrPath || typeof input?.path !== "string") return false;
+		const cwd = timingRuntime?.ctx?.cwd ?? process.cwd();
+		return resolve(cwd, input.path) === allowedAdrPath;
 	}
 
 	function stableMutationTarget(input) {
@@ -191,6 +199,10 @@ export default function (pi) {
 	});
 	pi.on("agent_settled", async (event) => {
 		if (!timingRuntime?.governed) return;
+		if (timingRuntime.kind === "adr" && timingRuntime.state?.adrAuthoring) {
+			await completeAdrAuthoring(event);
+			return;
+		}
 		if (timingRuntime.kind === "adr") {
 			try {
 				const result = timingRuntime.executionResult ?? extractAuditExecutionResult(event?.messages ?? []);
@@ -199,6 +211,7 @@ export default function (pi) {
 				timingRuntime.timing = finishWorkflowTiming(timingRuntime.state.timing, "completed");
 				timingRuntime.state = { ...timingRuntime.state, timing: timingRuntime.timing };
 				restoreAuditTools(timingRuntime);
+				allowedAdrPath = undefined;
 				persistState(timingRuntime.state);
 				mutationPolicy = MUTATION_POLICIES.WORK;
 				const proposal = completed.proposal;
@@ -250,6 +263,7 @@ export default function (pi) {
 		if (mutationPolicy === MUTATION_POLICIES.IMPLEMENT) return;
 		const isRepositoryMutation = event.toolName === "write" || event.toolName === "edit" || (event.toolName === "bash" && isMutatingBash(event.input?.command ?? ""));
 		if (!isRepositoryMutation) return;
+		if (mutationPolicy === MUTATION_POLICIES.ADR_AUTHORING && (event.toolName === "write" || event.toolName === "edit") && isAllowedAdrTarget(event.input)) return;
 		const blocked = blockedMutation(event.toolName, event.input, ctx);
 		return { block: true, reason: blocked.content[0].text, ...(blocked.terminate ? { terminate: true } : {}) };
 	});
@@ -305,13 +319,73 @@ export default function (pi) {
 		if (state.proposalFingerprint !== proposalFingerprint(state.proposal)) throw new ControlPlaneError("Pending ADR proposal state is stale; regenerate the proposal before approving.");
 		const stack = referenceStack(ctx);
 		const result = await stack.adr.persistApproved({ ...state, repositoryRoot: ctx.cwd }, state.proposal);
-		if (typeof stack.workContext.validateWorkItem === "function") await stack.workContext.validateWorkItem({ ...state, repositoryRoot: ctx.cwd });
-		if (typeof stack.workContext.validate === "function") await stack.workContext.validate({ ...state, repositoryRoot: ctx.cwd });
-		const approved = { ...state, status: "completed", workflowState: "complete", approvalState: "approved", adrPersistence: result };
-		persistState(approved);
-		recordEvidence({ commandKind: "adr", workItemId: state.workItemId, approval: "approved", result });
-		const path = result?.applied_changes?.find((change) => change.operation === "create_file")?.path;
-		ctx.ui.notify(`ADR created through BRFX${path ? ` at ${path}` : "."}`, "info");
+		if (!result?.adrPath || typeof result.scaffold !== "string") throw new ControlPlaneError("BRFX ADR scaffold was not returned for authoring");
+		const authoring = { ...state, status: "authoring", workflowState: "authoring", approvalState: "approved", adrPersistence: result, adrPath: result.adrPath, adrScaffold: result.scaffold, adrAuthoring: true, mutationPolicy: MUTATION_POLICIES.ADR_AUTHORING };
+		allowedAdrPath = resolve(ctx.cwd, result.adrPath);
+		const runtime = startTiming("adr", ctx);
+		runtime.state = { ...authoring, timing: runtime.timing };
+		persistState(runtime.state);
+		mutationPolicy = MUTATION_POLICIES.ADR_AUTHORING;
+		const prompt = composeAdrAuthoringPrompt(runtime.state);
+		const governed = await transitionToGovernedTurn(prompt, runtime.state, { sendUserMessage: (message, options) => pi.sendUserMessage(message, options) }, persistState, recordEvidence, stack.agentExecution);
+		runtime.state = { ...governed, adrAuthoring: true, mutationPolicy: MUTATION_POLICIES.ADR_AUTHORING };
+		runtime.governed = true;
+		runtime.timing = runtime.state.timing;
+		ctx.ui.notify(`BRFX created ADR scaffold at ${result.adrPath}; authoring is restricted to that file.`, "info");
+	}
+
+	function composeAdrAuthoringPrompt(state) {
+		return [
+			`Populate the canonical ADR scaffold at ${state.adrPath}.`,
+			"",
+			"Use the approved proposal and gathered architectural evidence.",
+			"Preserve the generated ADR template and repository conventions.",
+			"Write the final ADR as Markdown into that exact file.",
+			"Include architectural context, decision, consequences, alternatives, and supported supersession/relationship information.",
+			`You may modify only ${state.adrPath}. Do not modify existing ADRs or any other repository files.`,
+			"",
+			"Approved proposal:", formatAdrProposal(state.proposal),
+			"",
+			"Generated ADR scaffold:", state.adrScaffold,
+		].join("\n");
+	}
+
+	async function completeAdrAuthoring(event) {
+		const runtime = timingRuntime;
+		const state = runtime.state;
+		try {
+			const stack = referenceStack(runtime.ctx);
+			const authored = await stack.adr.readAdr({ ...state, repositoryRoot: runtime.ctx.cwd }, state.adrPath);
+			if (!authored.trim() || authored === state.adrScaffold || !/(^|\n)#{1,6}[ \t]+\S/.test(authored)) throw new ControlPlaneError("canonical ADR file was not populated with Markdown");
+			const indexed = await stack.adr.indexAdrs({ ...state, repositoryRoot: runtime.ctx.cwd });
+			if (typeof stack.workContext.validateWorkItem === "function") await stack.workContext.validateWorkItem({ ...state, repositoryRoot: runtime.ctx.cwd });
+			if (typeof stack.workContext.validate === "function" ) await stack.workContext.validate({ ...state, repositoryRoot: runtime.ctx.cwd });
+			await validateAdrWithSextant(runtime.ctx, state);
+			const completed = { ...state, status: "completed", workflowState: "complete", adrAuthoring: false, adrContent: authored, adrIndex: indexed, mutationPolicy: MUTATION_POLICIES.WORK };
+			persistState(completed);
+			recordEvidence({ commandKind: "adr", workItemId: state.workItemId, authoring: "completed", adrPath: state.adrPath, index: indexed });
+			allowedAdrPath = undefined;
+			mutationPolicy = MUTATION_POLICIES.WORK;
+			runtime.state = completed;
+			finishTiming(runtime, "completed");
+			runtime.ctx.ui.notify(`ADR authored and indexed at ${state.adrPath}.`, "info");
+		} catch (error) {
+			const failed = { ...state, status: "failed", workflowState: "failed", adrAuthoring: false, adrAuthoringError: error.message, mutationPolicy: MUTATION_POLICIES.WORK };
+			persistState(failed);
+			runtime.state = failed;
+			allowedAdrPath = undefined;
+			mutationPolicy = MUTATION_POLICIES.WORK;
+			finishTiming(runtime, "failed", error.message);
+			runtime.ctx.ui.notify(`ADR authoring failed; scaffold remains at ${state.adrPath}: ${error.message}`, "error");
+		}
+	}
+
+	async function validateAdrWithSextant(ctx, state) {
+		for (const args of [["check", "--root", ctx.cwd], ["audit", "--root", ctx.cwd]]) {
+			const result = await runner(ctx).run("sextant", args, ctx.cwd);
+			if (result.code !== 0) throw new ControlPlaneError(`Sextant ${args[0]} failed after ADR authoring (exit ${result.code})`);
+			recordEvidence({ type: `adr-sextant-${args[0]}`, workItemId: state.workItemId, command: ["sextant", ...args], result });
+		}
 	}
 
 	async function orientAssemble(kind, state, promptId, ctx, runtime) {
@@ -319,10 +393,21 @@ export default function (pi) {
 		state = updatePhase(runtime, state, "sextant_orientation", "start");
 		state = await stack.architectureContext.orient({ repositoryRoot: ctx.cwd, state });
 		state = updatePhase(runtime, state, "sextant_orientation", "end");
+		if (kind === "adr") return { state: { ...state, assemblyState: "not_applicable", promptId: undefined }, prompt: composeAdrInvestigationPrompt(state) };
 		state = updatePhase(runtime, state, "prompt_assembly", "start");
 		const assembled = await stack.architectureContext.assemble({ repositoryRoot: ctx.cwd, state, promptId });
 		state = updatePhase(runtime, assembled.state, "prompt_assembly", "end");
 		return { state, prompt: assembled.prompt };
+	}
+
+	function composeAdrInvestigationPrompt(state) {
+		return [
+			"Investigate the architectural intent using the supplied Sextant orientation, repository evidence, and existing ADR authority.",
+			"Classify the request as one of: NEW_ADR_WARRANTED, EXISTING_ADR_GOVERNS, SPECIALIZE_EXISTING, SUPERSESSION_CANDIDATE, CONCEPT_OR_ARCHITECTURE_DOC_INSTEAD, NO_ADR_WARRANTED, INSUFFICIENT_EVIDENCE.",
+			"Do not create, edit, or persist files. Do not choose an ADR number or path.",
+			`Human architectural intent:\n${state.intent}`,
+			"Return a concise investigation and exactly one ADR_PROPOSAL_JSON object using the established proposal schema.",
+		].join("\n\n");
 	}
 
 	async function governed(kind, state, promptId, ctx, runtime) {

@@ -32,7 +32,25 @@ export function createBrfxWorkContext(runner, callbacks = {}) {
 			if (!proposal?.title) throw new Error("BRFX ADR persistence requires a proposal title");
 			const result = await runBrfxJson(runner, ["adr", "new", proposal.title], repositoryRoot, "BRFX adr new");
 			callbacks.onEvidence?.({ type: "brfx-adr-command", workItemId: workItem?.workItemId, command: ["brfx", "adr", "new", proposal.title, "--root", repositoryRoot, "--format", "json"], result, proposal });
+			const adrPath = extractCreatedAdrPath(result);
+			if (!adrPath) throw new Error("BRFX adr new did not identify the created canonical ADR path");
+			const absolutePath = resolve(repositoryRoot, adrPath);
+			if (relative(resolve(repositoryRoot, "docs", "adrs"), absolutePath).startsWith("..")) throw new Error("BRFX adr new returned an ADR path outside docs/adrs");
+			const scaffold = await readFile(absolutePath, "utf8");
+			return { ...result, adrPath, scaffold };
+		},
+		async indexAdrs(workItem) {
+			const repositoryRoot = workItem?.repositoryRoot ?? process.cwd();
+			const result = await runBrfxJson(runner, ["adr", "index"], repositoryRoot, "BRFX adr index");
+			callbacks.onEvidence?.({ type: "brfx-adr-index-command", workItemId: workItem?.workItemId, command: ["brfx", "adr", "index", "--root", repositoryRoot, "--format", "json"], result });
 			return result;
+		},
+		async readAdr(workItem, adrPath) {
+			const repositoryRoot = workItem?.repositoryRoot ?? process.cwd();
+			if (typeof adrPath !== "string" || !/^docs\/adrs\/[^/]+\.md$/.test(adrPath)) throw new Error("canonical ADR path is invalid");
+			const absolutePath = resolve(repositoryRoot, adrPath);
+			if (relative(resolve(repositoryRoot, "docs", "adrs"), absolutePath).startsWith("..")) throw new Error("canonical ADR path is outside docs/adrs");
+			return readFile(absolutePath, "utf8");
 		},
 		async recordRun(workItem, role = "audit") {
 			if (!workItem?.workItemId) throw new Error("BRFX run persistence requires a Work Item ID");
@@ -100,9 +118,6 @@ async function inspectBrfxWorkItem(runner, workItemId, repositoryRoot) {
 }
 
 async function listBrfxAdrs(runner, repositoryRoot) {
-	const value = await runBrfxJson(runner, ["adr", "index"], repositoryRoot, "BRFX adr index");
-	const indexed = Array.isArray(value) ? value : value?.adrs ?? value?.entries ?? [];
-	if (indexed.length) return indexed;
 	const indexPath = join(repositoryRoot, "docs", "adrs", "ADR_INDEX.md");
 	try {
 		const index = await readFile(indexPath, "utf8");
@@ -114,7 +129,17 @@ async function listBrfxAdrs(runner, repositoryRoot) {
 			documents.push({ id: match[1], title: match[2].trim(), path: join("docs", "adrs", path), content: await readFile(absolute, "utf8") });
 		}
 		return documents;
-	} catch { return indexed; }
+	} catch { return []; }
+}
+
+function extractCreatedAdrPath(value) {
+	const candidates = [
+		value?.adrPath,
+		value?.path,
+		value?.adr?.path,
+		...(Array.isArray(value?.applied_changes) ? value.applied_changes.filter((change) => change?.operation === "create_file").map((change) => change.path) : []),
+	];
+	return candidates.find((path) => typeof path === "string" && /^docs\/adrs\/[^/]+\.md$/.test(path));
 }
 
 async function validateBrfxWorkItem(runner, workItemId, repositoryRoot, callbacks) {

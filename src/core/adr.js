@@ -81,5 +81,13 @@ export function createAdrProposalWorkflow({ workContext, adrPersistence }) {
 			if (typeof adrPersistence !== "function") throw new Error("canonical BRFX ADR persistence is unavailable");
 			return adrPersistence(workItem, proposal);
 		},
+		async readAdr(workItem, adrPath) {
+			if (typeof workContext.readAdr !== "function") throw new Error("canonical BRFX ADR reading is unavailable");
+			return workContext.readAdr(workItem, adrPath);
+		},
+		async indexAdrs(workItem) {
+			if (typeof workContext.indexAdrs !== "function") throw new Error("canonical BRFX ADR indexing is unavailable");
+			return workContext.indexAdrs(workItem);
+		},
 	};
 }

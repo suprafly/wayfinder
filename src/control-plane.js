@@ -12,6 +12,7 @@ export const MUTATION_POLICIES = {
 	IMPLEMENT: "implement-open-after-transition",
 	AUDIT: "audit-read-only",
 	ADR: "adr-read-only",
+	ADR_AUTHORING: "adr-scoped-authoring",
 	AMEND: "amend-closed",
 };
 

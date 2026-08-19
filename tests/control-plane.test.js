@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -41,7 +41,7 @@ function makePi(options = {}) {
 	};
 	if (options.toolOverride) {
 		pi.registerTool = (tool) => { toolOverrides[tool.name] = tool; };
-		pi.getToolDefinition = (name) => ({ name, parameters: { type: "object" }, execute: async () => { pi.originalToolExecutions = (pi.originalToolExecutions ?? 0) + 1; return { content: [{ type: "text", text: "executed" }] }; } });
+		pi.getToolDefinition = (name) => ({ name, parameters: { type: "object" }, execute: async (...args) => { pi.originalToolExecutions = (pi.originalToolExecutions ?? 0) + 1; return options.toolExecute ? options.toolExecute(name, ...args) : { content: [{ type: "text", text: "executed" }] }; } });
 	}
 	return { pi, handlers, commands, entries, executions, notices, statuses, seedContents, toolOverrides, messages: pi.messages, get activeTools() { return activeTools; }, ctx: (cwd = "/repo") => ({ cwd, signal: undefined, ...(options.modelContext ?? {}), ui: { notify: (message) => notices.push(message), ...(options.status ? { setStatus: (_key, value) => statuses.push(value) } : {}) } }) };
 }
@@ -926,6 +926,28 @@ test("ADR workflow persists only through its injected canonical persistence capa
 	await assert.rejects(() => workflow.persistApproved({ workItemId: "WRK-ADR" }, { status: "NO_ADR_WARRANTED" }), /not persistable/);
 });
 
+test("BRFX ADR adapter returns and reads the canonical scaffold without choosing its number", async () => {
+	const root = await mkdtemp(join(tmpdir(), "wayfinder-adr-brfx-"));
+	try {
+		await mkdir(join(root, "docs", "adrs"), { recursive: true });
+		const calls = [];
+		const runner = { run: async (command, args, cwd) => {
+			calls.push({ command, args, cwd });
+			if (args[0] === "adr" && args[1] === "new") {
+				await writeFile(join(root, "docs/adrs/ADR-0042 - Canonical boundary.md"), "# ADR-0042: Canonical boundary\n\nStatus\n\nContext\n\nDecision\n", "utf8");
+				return result(JSON.stringify({ applied_changes: [{ path: "docs/adrs/ADR-0042 - Canonical boundary.md", operation: "create_file" }] }));
+			}
+			return result(JSON.stringify({ adrs: [] }));
+		} };
+		const context = createBrfxWorkContext(runner);
+		const created = await context.recordAdr({ workItemId: "WRK-ADR", repositoryRoot: root }, { title: "Canonical boundary" });
+		assert.equal(created.adrPath, "docs/adrs/ADR-0042 - Canonical boundary.md");
+		assert.match(created.scaffold, /Status/);
+		assert.equal(calls[0].args.slice(0, 3).join(" "), "adr new Canonical boundary");
+		assert.equal(await context.readAdr({ repositoryRoot: root }, created.adrPath), created.scaffold);
+	} finally { await rm(root, { recursive: true, force: true }); }
+});
+
 test("/adr stops at an explicit approval gate and exposes no mutation tools", async () => {
 	const h = makePi({ exec: async (command, args) => {
 		if (command === "brfx" && args[0] === "adr" && args[1] === "new") return result(JSON.stringify({ applied_changes: [{ path: "docs/adrs/ADR-0002 - shell.md", operation: "create_file" }] }));
@@ -948,6 +970,46 @@ test("/adr stops at an explicit approval gate and exposes no mutation tools", as
 	assert.match(h.notices.at(-1), /Approve with \/adr approve/);
 	await h.commands.adr.handler("approve", h.ctx());
 	assert.equal(h.executions.filter((call) => call.args[0] === "adr" && call.args[1] === "new").length, 1);
+});
+
+test("/adr uses Sextant orientation without prompt assembly and authorizes only the BRFX ADR file", async () => {
+	const root = await mkdtemp(join(tmpdir(), "wayfinder-adr-flow-"));
+	try {
+		await mkdir(join(root, "docs", "adrs"), { recursive: true });
+		const canonicalPath = "docs/adrs/ADR-0002 - canonical-proposal-boundary.md";
+		const h = makePi({ toolOverride: true, exec: async (command, args) => {
+			if (command === "brfx" && args[0] === "work" && args[1] === "new") return result(brfxOutput("WRK-ADR-FLOW"));
+			if (command === "brfx" && args[0] === "work" && args[1] === "run") return result(JSON.stringify({ applied_changes: [{ path: "docs/work/WRK-ADR-FLOW/runs/01ADR.yml", operation: "create_file" }] }));
+			if (command === "brfx" && args[0] === "adr" && args[1] === "index") return result(JSON.stringify({ adrs: [] }));
+			if (command === "brfx" && args[0] === "adr" && args[1] === "new") {
+				await writeFile(join(root, canonicalPath), "# ADR-0002: Canonical proposal boundary\n\nStatus\n\nContext\n\nDecision\n\nConsequences\n", "utf8");
+				return result(JSON.stringify({ applied_changes: [{ path: canonicalPath, operation: "create_file" }] }));
+			}
+			if (command === "brfx" && (args[0] === "validate" || (args[0] === "work" && args[1] === "validate"))) return result(JSON.stringify({ final_status: "success" }));
+			if (command === "sextant" && (args[0] === "check" || args[0] === "audit")) return result("ok");
+			if (command === "sextant" && args[0] === "explain") return result("{}");
+			return result("ok");
+		}, toolExecute: async (_name, _toolCallId, params) => { await writeFile(join(root, params.path), params.content, "utf8"); return { content: [{ type: "text", text: "written" }] }; } });
+		await loadExtension(h.pi, "adr-brfx-flow");
+		await h.commands.adr.handler("Should one canonical proposal boundary govern the architecture?", h.ctx(root));
+		assert.equal(h.executions.some((call) => call.command === "sextant" && call.args[0] === "prompt"), false);
+		assert.ok(h.executions.some((call) => call.command === "sextant" && call.args[0] === "explain"));
+		assert.equal((await h.handlers.tool_call({ toolName: "write", input: { path: canonicalPath } })).block, true);
+		const proposal = { status: "NEW_ADR_WARRANTED", title: "Canonical proposal boundary", decision_summary: "Use one boundary", context: "Context", existing_authority: [], supersedes: [], retains: [], evidence: ["src/composition-root.js"], consequences: "One owner", alternatives: [], open_questions: [] };
+		await h.handlers.agent_end({ messages: [{ role: "assistant", content: `${ADR_PROPOSAL_MARKER}\n${JSON.stringify(proposal)}` }] });
+		await h.handlers.agent_settled({}, h.ctx(root));
+		assert.equal(h.executions.filter((call) => call.command === "brfx" && call.args[0] === "adr" && call.args[1] === "new").length, 0);
+		await h.commands.adr.handler("approve", h.ctx(root));
+		assert.equal(h.executions.filter((call) => call.command === "brfx" && call.args[0] === "adr" && call.args[1] === "new").length, 1);
+		const blocked = await h.handlers.tool_call({ toolName: "write", input: { path: "docs/adrs/ADR-0001 - existing.md" } });
+		assert.equal(blocked.block, true);
+		await h.toolOverrides.write.execute("write-adr", { path: canonicalPath, content: "# ADR-0002: Canonical proposal boundary\n\nStatus\n\nAccepted\n\nContext\n\nDecision\n\nConsequences\n" });
+		await h.handlers.agent_settled({}, h.ctx(root));
+		assert.match(await readFile(join(root, canonicalPath), "utf8"), /^# ADR-0002/m);
+		assert.equal(h.executions.filter((call) => call.command === "brfx" && call.args[0] === "adr" && call.args[1] === "index").length, 1);
+		assert.equal(h.executions.filter((call) => call.command === "sextant" && call.args[0] === "check").length, 1);
+		assert.equal(h.executions.filter((call) => call.command === "sextant" && call.args[0] === "audit").length, 1);
+	} finally { await rm(root, { recursive: true, force: true }); }
 });
 
 test("audit delegates durable candidates to the composed finding workflow with the audit run", async () => {

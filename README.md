@@ -26,7 +26,7 @@ From a git repository during development:
 pi install git:github.com/ORG/pi-brfx-sextant-control-plane
 ```
 
-The package manifest exposes `extensions/` through Pi's supported `pi` package manifest. It does not install project-specific prompts or architecture configuration: each target repository owns its Sextant configuration and repository prompts, including `docs/prompts/implement.md`, `docs/prompts/audit.md`, and `docs/prompts/adr.md`.
+The package manifest exposes `extensions/` through Pi's supported `pi` package manifest. It does not install project-specific prompts or architecture configuration: each target repository owns its Sextant configuration and repository prompts, including `docs/prompts/implement.md` and `docs/prompts/audit.md`. `/adr` uses BRFX-owned ADR creation and Sextant orientation without requiring an `adr.md` prompt.
 
 ## Command hierarchy
 
