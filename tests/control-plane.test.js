@@ -12,7 +12,7 @@ import { inspectProseAuditFindings, parseAuditResult, validateAuditResult, eligi
 import { extractAuditExecutionResult } from "../src/adapters/pi.js";
 import { createBrfxWorkContext } from "../src/adapters/brfx.js";
 import { createRepositoryContext } from "../src/core/repository-context.js";
-import { ADR_PROPOSAL_MARKER, ADR_PROPOSAL_STATUSES, createAdrProposalWorkflow, normalizeAdrProposal, parseAdrProposal, proposalFingerprint } from "../src/core/adr.js";
+import { ADR_PROPOSAL_MARKER, ADR_PROPOSAL_STATUSES, createAdrProposalWorkflow, formatAdrProposal, normalizeAdrProposal, parseAdrProposal, proposalFingerprint } from "../src/core/adr.js";
 
 const result = (stdout, code = 0, stderr = "") => ({ stdout, stderr, code });
 const brfxOutput = (id = "WRK-01TEST--bounded") => JSON.stringify({ applied_changes: [{ path: `docs/work/${id}/seed.md`, operation: "create_file" }] });
@@ -1064,6 +1064,13 @@ test("ADR proposal parsing is bounded, provider-neutral, and retains relationshi
 	assert.throws(() => normalizeAdrProposal({ classification: "MAKE_AN_ADR_I_GUESS", reasoning: "Guessing." }), /unsupported classification/);
 	assert.throws(() => normalizeAdrProposal({ classification: "NEW_ADR_WARRANTED" }), /missing required field "reasoning"/);
 	assert.throws(() => normalizeAdrProposal({ classification: "NO_ADR_WARRANTED", reasoning: "Concern noted." }), /requires title and decision_summary/);
+	for (const [field, value] of [["existing_authority", "ADR-0003"], ["alternatives", "Do nothing"], ["evidence", "src/example.ts"], ["retains", null]]) {
+		assert.throws(() => normalizeAdrProposal({ ...adrProposal("EXISTING_ADR_GOVERNS"), [field]: value }), new RegExp(`field \\\"${field}\\\" must be an array`));
+	}
+	const faithful = normalizeAdrProposal({ ...adrProposal("EXISTING_ADR_GOVERNS"), existing_authority: ["ADR-0003"], alternatives: ["Keep the current boundary"], open_questions: ["Which surface owns restoration?"] });
+	assert.match(formatAdrProposal(faithful), /ADR-0003/);
+	assert.match(formatAdrProposal(faithful), /Keep the current boundary/);
+	assert.match(formatAdrProposal(faithful), /Which surface owns restoration/);
 });
 
 test("ADR extraction accepts one raw or fenced terminal object and fails closed on ambiguity", async () => {
@@ -1091,7 +1098,7 @@ test("ADR extraction accepts one raw or fenced terminal object and fails closed 
 
 test("ADR-worthy raw JSON still enters pending approval and fingerprints normalized semantics", async () => {
 	const workflow = createAdrProposalWorkflow({ workContext: {} });
-	const completed = await workflow.complete({ workItemId: "WRK-ADR" }, JSON.stringify({ classification: "NEW_ADR_WARRANTED", reasoning: "Evidence supports this proposal.", title: "Canonical boundary", decision_summary: "Use one boundary", id: "ADR-9999", date: "2099-01-01", project: "foreign", status: "accepted" }));
+	const completed = await workflow.complete({ workItemId: "WRK-ADR" }, JSON.stringify({ ...adrProposal("NEW_ADR_WARRANTED"), id: "ADR-9999", date: "2099-01-01", project: "foreign", status: "accepted" }));
 	assert.equal(Object.hasOwn(completed, "approvalEligible"), false);
 	assert.equal(completed.proposal.classification, "NEW_ADR_WARRANTED");
 	assert.equal(completed.proposalFingerprint, proposalFingerprint(completed.proposal));

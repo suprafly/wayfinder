@@ -406,13 +406,18 @@ export default function (pi) {
 	function composeAdrInvestigationPrompt(state) {
 		return [
 			"The human has explicitly requested an ADR proposal. Investigate the architectural intent using the supplied Sextant orientation, repository evidence, and existing ADR authority.",
+			"This is an evidence-bounded, read-only investigation. Only claim what successfully inspected repository evidence establishes. A failed read, missing path, unavailable tool, or uninspected directory provides no positive evidence. Distinguish observed implementation evidence, existing architectural authority, inference, and uncertainty. When evidence is partial, say so. Do not use universal language such as all, always, none, every, or throughout the repository unless the supplied complete inventory or successful inspection establishes the complete relevant set. Do not invent paths.",
+			"Repository paths marked [file] may be read directly. Paths marked [directory] are navigation landmarks, not readable files; do not call read on a directory. Use the supplied child manifest to choose a concrete file. Do not invent conventional filenames such as index.ts or README.md unless present in the repository map. Use only the available repository investigation capabilities listed in the governed context; do not attempt any capability that is not listed as available.",
 			"Classify the request as one of: NEW_ADR_WARRANTED, EXISTING_ADR_GOVERNS, SPECIALIZE_EXISTING, SUPERSESSION_CANDIDATE, CONCEPT_OR_ARCHITECTURE_DOC_INSTEAD, NO_ADR_WARRANTED, INSUFFICIENT_EVIDENCE.",
-			"Return exactly one ADR_PROPOSAL_JSON object containing classification, reasoning, title, decision_summary, context, consequences, alternatives, existing_authority, supersedes, retains, evidence, and open_questions. Use the property name classification exactly; do not use type, status, kind, result, or another alias.",
+			"Return exactly one final raw JSON object containing classification, reasoning, title, decision_summary, context, consequences, alternatives, existing_authority, supersedes, retains, evidence, and open_questions. Do not prefix or wrap the JSON in a result sentinel. Use the property name classification exactly; do not use type, status, kind, result, or another alias.",
+			`Preferred result shape (raw JSON; preserve these exact types):
+{"classification":"EXISTING_ADR_GOVERNS","reasoning":"Existing authority substantially overlaps the requested decision.","title":"Define editor selection state ownership and lifecycle","decision_summary":"...","context":"...","consequences":"...","alternatives":["Keep selection state surface-local","Persist selection state as canonical workspace state"],"existing_authority":["ADR-0003 - Use SAP as the application architecture","ADR-0007 - Define interaction modes"],"supersedes":[],"retains":["ADR-0003 - Use SAP as the application architecture"],"evidence":["src/lib/actions/panelSelection.ts","src/lib/projections/selectionProjection.ts"],"open_questions":[]}
+alternatives, existing_authority, supersedes, retains, evidence, and open_questions MUST be JSON arrays. Use [] when there are genuinely no entries. Do not encode lists as newline-delimited strings. The required string fields classification, reasoning, title, decision_summary, context, and consequences must be non-empty strings.`,
 			"Classification is advisory relationship metadata. It must not prevent you from producing the requested proposal. Do not invent novelty merely to justify it. When authority overlaps, explain whether the proposal clarifies, specializes, reaffirms, narrows, relates to, or intentionally duplicates that authority; do not automatically claim supersession.",
 			"Even for NO_ADR_WARRANTED or CONCEPT_OR_ARCHITECTURE_DOC_INSTEAD, draft the best bounded proposal and make the concern prominent. For INSUFFICIENT_EVIDENCE, expose uncertainty and open questions rather than terminating the workflow.",
 			"Do not create, edit, or persist files. Do not choose an ADR number or path.",
 			`Human architectural intent:\n${state.intent}`,
-			"Return a concise investigation and exactly one ADR_PROPOSAL_JSON object using the exact contract above.",
+			"Return a concise investigation followed by exactly one raw JSON object using the exact contract above.",
 		].join("\n\n");
 	}
 
@@ -440,6 +445,8 @@ export default function (pi) {
 			workContext: materializedWork,
 			workItem: state,
 			orientation: assembled.state,
+			intent: state.intent,
+			activeCapabilities: typeof pi.getActiveTools === "function" ? pi.getActiveTools().filter((name) => !MUTATION_TOOL_NAMES.has(name) && !(kind === "adr" && isExternalResearchCapability(name))) : [],
 		});
 		state = { ...assembled.state, repositoryContext: repository, workContext: repository.workContext ?? state.workContext ?? state };
 		persistState(state);
