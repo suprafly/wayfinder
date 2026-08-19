@@ -26,7 +26,7 @@ From a git repository during development:
 pi install git:github.com/ORG/pi-brfx-sextant-control-plane
 ```
 
-The package manifest exposes `extensions/` through Pi's supported `pi` package manifest. It does not install project-specific prompts or architecture configuration: each target repository owns its Sextant configuration and repository prompts, including `docs/prompts/implement.md` and `docs/prompts/audit.md`.
+The package manifest exposes `extensions/` through Pi's supported `pi` package manifest. It does not install project-specific prompts or architecture configuration: each target repository owns its Sextant configuration and repository prompts, including `docs/prompts/implement.md`, `docs/prompts/audit.md`, and `docs/prompts/adr.md`.
 
 ## Command hierarchy
 
@@ -97,4 +97,4 @@ After installing this generic package, in a Tiger Radio checkout:
 
 Do not add Tiger Radio paths or semantics to this package.
 
-Remaining scope: explicit Work Item selection for ambiguous future histories, stronger arbitrary-shell enforcement, and a true prompt-replacement primitive if Pi adds one. `/assemble` performs and persists orientation plus Sextant assembly but does not create a Work Item or start a governed model turn. `/audit` remains permanently read-only after transition, including its setup-failure path.
+Remaining scope: explicit Work Item selection for ambiguous future histories, stronger arbitrary-shell enforcement, and a true prompt-replacement primitive if Pi adds one. `/assemble` performs and persists orientation plus Sextant assembly but does not create a Work Item or start a governed model turn. `/audit` remains permanently read-only after transition, including its setup-failure path. `/adr` performs read-only architectural investigation, presents a bounded proposal, and requires `/adr approve` before invoking canonical BRFX ADR creation; `/adr reject` closes the proposal without creating an ADR.

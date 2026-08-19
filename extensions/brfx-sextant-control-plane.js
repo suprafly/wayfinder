@@ -16,6 +16,7 @@ import {
 import { createWayfinderReferenceStack } from "../src/composition-root.js";
 import { createWayfinderVerificationPort } from "../src/core/verification.js";
 import { extractAuditExecutionResult } from "../src/adapters/pi.js";
+import { formatAdrProposal, proposalFingerprint } from "../src/core/adr.js";
 
 export default function (pi) {
 	let activeWorkflow;
@@ -129,7 +130,7 @@ export default function (pi) {
 		if (timingRuntime === runtime) timingRuntime = undefined;
 	};
 	const restrictAuditTools = (runtime) => {
-		if (!runtime || runtime.kind !== "audit" || typeof pi.getActiveTools !== "function" || typeof pi.setActiveTools !== "function") return;
+		if (!runtime || !["audit", "adr"].includes(runtime.kind) || typeof pi.getActiveTools !== "function" || typeof pi.setActiveTools !== "function") return;
 		runtime.auditToolNamesBefore = pi.getActiveTools();
 		runtime.auditToolNames = runtime.auditToolNamesBefore.filter((name) => !MUTATION_TOOL_NAMES.has(name));
 		pi.setActiveTools(runtime.auditToolNames);
@@ -142,7 +143,7 @@ export default function (pi) {
 	};
 
 	const persistState = (state) => {
-		if (state.status === "completed" || state.status === "verification_failed" || state.status === "finding_persistence_failed" || state.status === "policy_exhausted" || state.status === "unverified" || state.workflowState === "complete") {
+		if (state.status === "completed" || state.status === "verification_failed" || state.status === "finding_persistence_failed" || state.status === "policy_exhausted" || state.status === "unverified" || state.status === "rejected" || state.workflowState === "complete") {
 			lastCompletedWorkItem = state;
 			activeWorkflow = undefined;
 		} else {
@@ -190,6 +191,29 @@ export default function (pi) {
 	});
 	pi.on("agent_settled", async (event) => {
 		if (!timingRuntime?.governed) return;
+		if (timingRuntime.kind === "adr") {
+			try {
+				const result = timingRuntime.executionResult ?? extractAuditExecutionResult(event?.messages ?? []);
+				const completed = await referenceStack(timingRuntime.ctx).adr.complete(timingRuntime.state, result.assistant_text ?? "");
+				timingRuntime.state = { ...timingRuntime.state, ...completed, status: "awaiting_approval", workflowState: "awaiting_approval", approvalState: "pending" };
+				timingRuntime.timing = finishWorkflowTiming(timingRuntime.state.timing, "completed");
+				timingRuntime.state = { ...timingRuntime.state, timing: timingRuntime.timing };
+				restoreAuditTools(timingRuntime);
+				persistState(timingRuntime.state);
+				mutationPolicy = MUTATION_POLICIES.WORK;
+				const proposal = completed.proposal;
+				timingRuntime.ctx.ui.notify(`${formatAdrProposal(proposal)}\n\nApprove with /adr approve or reject with /adr reject.`, "info");
+			} catch (error) {
+				timingRuntime.state = { ...timingRuntime.state, status: "failed", workflowState: "failed", adrProposalError: error.message };
+				persistState(timingRuntime.state);
+				restoreAuditTools(timingRuntime);
+				finishTiming(timingRuntime, "failed", error.message, false);
+				timingRuntime.ctx.ui.notify(`ADR proposal could not be formed; no ADR was created: ${error.message}`, "error");
+			}
+			timingRuntime.governed = false;
+			timingRuntime = undefined;
+			return;
+		}
 		if (!timingRuntime.verificationReportSent) {
 			timingRuntime.state = updatePhase(timingRuntime, timingRuntime.state, "verification", "start");
 			const completion = await referenceStack(timingRuntime.ctx).core.completeExecution(
@@ -237,14 +261,14 @@ export default function (pi) {
 			state = { ...state, brfxProject: { ...state.brfxProject, validation } };
 			persistState(state);
 		}
-		if (kind === "audit" && !state.auditRunRecorded) {
+		if ((kind === "audit" || kind === "adr") && !state.auditRunRecorded) {
 			const workContext = referenceStack(ctx).workContext;
 			if (typeof workContext.recordRun !== "function") throw new ControlPlaneError("BRFX audit provenance is unavailable; audit remains closed.");
-			const run = await workContext.recordRun({ ...state, repositoryRoot: ctx.cwd }, "audit");
+			const run = await workContext.recordRun({ ...state, repositoryRoot: ctx.cwd }, kind);
 			if (state.brfxProject?.detected && typeof workContext.validate === "function") await workContext.validate({ ...state, repositoryRoot: ctx.cwd });
 			const runId = run?.run_id ?? run?.runId ?? run?.id ?? run?.applied_changes?.find((change) => /\/runs\/[^/]+\.yml$/.test(change.path ?? ""))?.path?.match(/\/runs\/([^/]+)\.yml$/)?.[1];
 			if (!runId && state.brfxProject?.detected) throw new ControlPlaneError("BRFX audit run did not return a canonical RUN-ID");
-			state = { ...state, auditRunRecorded: true, ...(runId ? { auditRunId: runId } : {}) };
+			state = { ...state, auditRunRecorded: true, ...(runId ? { auditRunId: runId, adrRunId: runId } : {}) };
 			persistState(state);
 		}
 		persistTimedState(runtime, state);
@@ -269,6 +293,27 @@ export default function (pi) {
 		ctx.ui.notify(`Finding recorded for ${resolution.workItem.workItemId}${path ? ` at ${path}` : "."}`, "info");
 	}
 
+	async function handleAdrApproval(action, ctx) {
+		const state = activeWorkflow;
+		if (!state?.workflowKind || state.workflowKind !== "adr" || state.status !== "awaiting_approval" || !state.proposal) throw new ControlPlaneError(`/adr ${action} requires a pending ADR proposal`);
+		if (action === "reject") {
+			const rejected = { ...state, status: "rejected", workflowState: "complete", approvalState: "rejected" };
+			persistState(rejected);
+			ctx.ui.notify("ADR proposal rejected; no ADR was created.", "info");
+			return;
+		}
+		if (state.proposalFingerprint !== proposalFingerprint(state.proposal)) throw new ControlPlaneError("Pending ADR proposal state is stale; regenerate the proposal before approving.");
+		const stack = referenceStack(ctx);
+		const result = await stack.adr.persistApproved({ ...state, repositoryRoot: ctx.cwd }, state.proposal);
+		if (typeof stack.workContext.validateWorkItem === "function") await stack.workContext.validateWorkItem({ ...state, repositoryRoot: ctx.cwd });
+		if (typeof stack.workContext.validate === "function") await stack.workContext.validate({ ...state, repositoryRoot: ctx.cwd });
+		const approved = { ...state, status: "completed", workflowState: "complete", approvalState: "approved", adrPersistence: result };
+		persistState(approved);
+		recordEvidence({ commandKind: "adr", workItemId: state.workItemId, approval: "approved", result });
+		const path = result?.applied_changes?.find((change) => change.operation === "create_file")?.path;
+		ctx.ui.notify(`ADR created through BRFX${path ? ` at ${path}` : "."}`, "info");
+	}
+
 	async function orientAssemble(kind, state, promptId, ctx, runtime) {
 		const stack = referenceStack(ctx);
 		state = updatePhase(runtime, state, "sextant_orientation", "start");
@@ -289,20 +334,35 @@ export default function (pi) {
 			blockedAuditMutationCount = 0;
 			blockedAuditMutationKinds = new Set();
 		}
+		if (kind === "adr") {
+			const adrs = await referenceStack(ctx).adr.discover(ctx.cwd);
+			state = { ...state, existingAdrs: adrs };
+			persistState(state);
+		}
 		const assembled = await orientAssemble(kind, state, promptId, ctx, runtime);
 		restrictAuditTools(runtime);
 		state = updatePhase(runtime, assembled.state, "governed_model_turn", "start");
-		state = await transitionToGovernedTurn(assembled.prompt, assembled.state, { sendUserMessage: (prompt, options) => pi.sendUserMessage(prompt, options) }, persistState, recordEvidence, referenceStack(ctx).agentExecution);
+		const governedPrompt = kind === "adr" ? `${assembled.prompt}\n\n${formatExistingAdrContext(state.existingAdrs)}` : assembled.prompt;
+		state = await transitionToGovernedTurn(governedPrompt, assembled.state, { sendUserMessage: (prompt, options) => pi.sendUserMessage(prompt, options) }, persistState, recordEvidence, referenceStack(ctx).agentExecution);
 		if (runtime) { runtime.state = state; runtime.timing = state.timing; runtime.governed = true; }
 		mutationPolicy = state.mutationPolicy;
 		return state;
 	}
 
+	function formatExistingAdrContext(adrs = []) {
+		if (!adrs.length) return "BRFX existing ADR authority: no indexed ADRs were discovered.";
+		return ["BRFX existing ADR authority (inspect before proposing a new decision):", ...adrs.slice(0, 8).map((adr) => {
+			const content = typeof adr.content === "string" ? `\n${adr.content.slice(0, 2400)}` : "";
+			return `- ${adr.id ?? "ADR"}: ${adr.title ?? "untitled"}${content}`;
+		})].join("\n");
+	}
+
 	async function handle(kind, intent, ctx) {
 		mutationPolicy = MUTATION_POLICIES.WORK;
-		const runtime = startTiming(kind, ctx, activeWorkflow?.workflowKind === kind && activeWorkflow.timing?.status === "active" ? activeWorkflow.timing : undefined);
+		const approvalCommand = kind === "adr" && /^(approve|reject)\b/i.test(String(intent ?? "").trim());
+		const runtime = approvalCommand ? undefined : startTiming(kind, ctx, activeWorkflow?.workflowKind === kind && activeWorkflow.timing?.status === "active" ? activeWorkflow.timing : undefined);
 		try {
-			if (kind === "implement" || kind === "audit") {
+			if (!approvalCommand && (kind === "implement" || kind === "audit" || kind === "adr")) {
 				const agentExecution = referenceStack(ctx).agentExecution;
 				if (typeof agentExecution.preflight === "function") await agentExecution.preflight(ctx);
 			}
@@ -356,6 +416,10 @@ export default function (pi) {
 				ctx.ui.notify(`Work Item ${state.workItemId} ready at ${state.seedPath}`, "info");
 				return;
 			}
+			if (approvalCommand) {
+				await handleAdrApproval(String(intent).trim().split(/\s+/)[0].toLowerCase(), ctx);
+				return;
+			}
 			if (kind === "assemble") {
 				const promptId = intent.trim();
 				let state = await referenceStack(ctx).workContext.restore({ activeWorkflow, workflowKind: kind, promptId });
@@ -386,6 +450,7 @@ export default function (pi) {
 	pi.registerCommand("assemble", { description: "Assemble a Sextant prompt for the active Work Item", handler: (promptId, ctx) => handle("assemble", promptId, ctx) });
 	pi.registerCommand("implement", { description: "Create or restore a Work Item and enter a governed implementation turn", handler: (intent, ctx) => handle("implement", intent, ctx) });
 	pi.registerCommand("audit", { description: "Create or restore a Work Item and enter a read-only governed audit turn", handler: (intent, ctx) => handle("audit", intent, ctx) });
+	pi.registerCommand("adr", { description: "Investigate an architectural decision and require explicit approval before BRFX ADR creation", handler: (intent, ctx) => handle("adr", intent, ctx) });
 	pi.registerCommand("finding", { description: "Record concise Markdown through the existing BRFX finding operation", handler: (payload, ctx) => handleFinding(payload, ctx).catch((error) => { mutationPolicy = MUTATION_POLICIES.WORK; recordEvidence({ commandKind: "finding", failure: error instanceof Error ? error.message : String(error) }); ctx.ui.notify(`finding failed; no finding was recorded: ${error instanceof Error ? error.message : String(error)}`, "error"); }) });
 	pi.registerCommand("amend", { description: "Enter the governed amendment workflow when BRFX supports it", handler: (intent, ctx) => handle("amend", intent, ctx) });
 }

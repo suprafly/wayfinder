@@ -11,6 +11,7 @@ export const MUTATION_POLICIES = {
 	ASSEMBLE: "assemble-closed",
 	IMPLEMENT: "implement-open-after-transition",
 	AUDIT: "audit-read-only",
+	ADR: "adr-read-only",
 	AMEND: "amend-closed",
 };
 
@@ -22,7 +23,7 @@ export const RULE_FAMILY_RULE_CAP = 6;
 export const VERIFICATION_CONFIG_FILES = ["wayfinder.json", ".wayfinder.json"];
 export const RELATED_CONCEPT_CAP = 2;
 export const ORIENTATION_PROJECTION_MAX_BYTES = 12000;
-export const TIMED_WORKFLOW_KINDS = new Set(["implement", "audit", "amend"]);
+export const TIMED_WORKFLOW_KINDS = new Set(["implement", "audit", "amend", "adr"]);
 
 export function createWorkflowTiming(workflowKind, startedAtMs = Date.now()) {
 	const startedAt = new Date(startedAtMs).toISOString();

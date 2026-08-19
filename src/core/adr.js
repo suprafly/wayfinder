@@ -1,0 +1,85 @@
+import { createHash } from "node:crypto";
+
+export const ADR_PROPOSAL_MARKER = "ADR_PROPOSAL_JSON";
+export const ADR_PROPOSAL_STATUSES = Object.freeze([
+	"NEW_ADR_WARRANTED",
+	"EXISTING_ADR_GOVERNS",
+	"SPECIALIZE_EXISTING",
+	"SUPERSESSION_CANDIDATE",
+	"CONCEPT_OR_ARCHITECTURE_DOC_INSTEAD",
+	"NO_ADR_WARRANTED",
+	"INSUFFICIENT_EVIDENCE",
+]);
+
+const MAX_ITEMS = 12;
+const MAX_TEXT = 12000;
+
+export function proposalFingerprint(proposal) {
+	return createHash("sha256").update(JSON.stringify(proposal)).digest("hex").slice(0, 24);
+}
+
+export function parseAdrProposal(value) {
+	const text = typeof value === "string" ? value : value?.assistant_text ?? "";
+	const marker = text.indexOf(ADR_PROPOSAL_MARKER);
+	if (marker < 0) throw new Error(`Agent result did not contain ${ADR_PROPOSAL_MARKER}`);
+	const candidate = text.slice(marker + ADR_PROPOSAL_MARKER.length).trim().replace(/^```(?:json)?\s*/i, "").replace(/```\s*$/, "");
+	let raw;
+	try { raw = JSON.parse(candidate); } catch { throw new Error(`${ADR_PROPOSAL_MARKER} was not valid JSON`); }
+	return normalizeAdrProposal(raw);
+}
+
+export function normalizeAdrProposal(raw) {
+	if (!raw || typeof raw !== "object") throw new Error("ADR proposal must be an object");
+	if (!ADR_PROPOSAL_STATUSES.includes(raw.status)) throw new Error(`ADR proposal has unsupported status: ${raw.status}`);
+	const proposal = {
+		status: raw.status,
+		title: text(raw.title),
+		decision_summary: text(raw.decision_summary),
+		context: text(raw.context),
+		existing_authority: list(raw.existing_authority),
+		supersedes: list(raw.supersedes),
+		retains: list(raw.retains),
+		evidence: list(raw.evidence),
+		consequences: text(raw.consequences),
+		alternatives: list(raw.alternatives),
+		open_questions: list(raw.open_questions),
+	};
+	if (proposal.status === "NEW_ADR_WARRANTED" && (!proposal.title || !proposal.decision_summary)) throw new Error("A new ADR proposal requires title and decision_summary");
+	return proposal;
+}
+
+function text(value) { return typeof value === "string" ? value.trim().slice(0, MAX_TEXT) : ""; }
+function list(value) { return Array.isArray(value) ? value.filter((item) => typeof item === "string").map((item) => item.trim().slice(0, MAX_TEXT)).filter(Boolean).slice(0, MAX_ITEMS) : []; }
+
+export function formatAdrProposal(proposal) {
+	return [
+		`ADR proposal status: ${proposal.status}`,
+		proposal.title ? `Title: ${proposal.title}` : undefined,
+		proposal.decision_summary ? `Decision: ${proposal.decision_summary}` : undefined,
+		proposal.existing_authority.length ? `Existing authority:\n${proposal.existing_authority.map((item) => `- ${item}`).join("\n")}` : "Existing authority: none identified",
+		proposal.supersedes.length ? `Would supersede:\n${proposal.supersedes.map((item) => `- ${item}`).join("\n")}` : "Would supersede: none",
+		proposal.retains.length ? `Retains:\n${proposal.retains.map((item) => `- ${item}`).join("\n")}` : undefined,
+		proposal.evidence.length ? `Evidence:\n${proposal.evidence.map((item) => `- ${item}`).join("\n")}` : undefined,
+		proposal.consequences ? `Consequences: ${proposal.consequences}` : undefined,
+		"Explicit approval is required before any ADR is created.",
+	].filter(Boolean).join("\n\n");
+}
+
+export function createAdrProposalWorkflow({ workContext, adrPersistence }) {
+	return {
+		name: "adr",
+		async discover(repositoryRoot) {
+			if (typeof workContext.listAdrs !== "function") return [];
+			return workContext.listAdrs(repositoryRoot);
+		},
+		async complete(workItem, assistantText) {
+			const proposal = parseAdrProposal(assistantText);
+			return { proposal, proposalFingerprint: proposalFingerprint(proposal), workItemId: workItem?.workItemId };
+		},
+		async persistApproved(workItem, proposal) {
+			if (proposal.status !== "NEW_ADR_WARRANTED" && proposal.status !== "SUPERSESSION_CANDIDATE") throw new Error(`ADR status ${proposal.status} is not persistable`);
+			if (typeof adrPersistence !== "function") throw new Error("canonical BRFX ADR persistence is unavailable");
+			return adrPersistence(workItem, proposal);
+		},
+	};
+}
