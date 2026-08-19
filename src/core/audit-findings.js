@@ -37,14 +37,17 @@ export function extractProseAuditFindings(source) {
 	if (!findingsMarker) return [];
 	const report = source.slice(findingsMarker.index + findingsMarker[0].length);
 	const headings = [...report.matchAll(/^#{2,6}\s+(.+?)\s*$/gm)];
+	const numbered = headings.length === 0 ? [...report.matchAll(/^\s*\d+[.)]\s+(.+?)\s*$/gm)] : [];
+	const sections = headings.length > 0
+		? headings.map((heading, index) => ({ title: heading[1], start: heading.index + heading[0].length, end: headings[index + 1]?.index ?? report.length }))
+		: numbered.map((heading, index) => ({ title: heading[1], start: heading.index + heading[0].length, end: numbered[index + 1]?.index ?? report.length }));
 	const candidates = [];
-	for (let index = 0; index < headings.length; index += 1) {
-		const title = durableSectionTitle(headings[index][1]);
+	for (const section of sections) {
+		const title = durableSectionTitle(section.title.split(/:\s*/, 1)[0]);
 		if (!title) continue;
-		const start = headings[index].index + headings[index][0].length;
-		const end = headings[index + 1]?.index ?? report.length;
-		const body = report.slice(start, end).replace(/\s+/g, " ").trim();
-		const evidence = proseEvidence(report.slice(start, end));
+		const inlineConclusion = section.title.includes(":") ? section.title.slice(section.title.indexOf(":") + 1).trim() : "";
+		const body = `${inlineConclusion} ${report.slice(section.start, section.end)}`.replace(/\s+/g, " ").trim();
+		const evidence = proseEvidence(`${inlineConclusion} ${report.slice(section.start, section.end)}`);
 		if (!body || evidence.length === 0) continue;
 		candidates.push({ title, conclusion: body.slice(0, MAX_CONCLUSION_LENGTH), evidence, durable: true });
 	}

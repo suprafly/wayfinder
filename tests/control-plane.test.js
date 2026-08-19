@@ -258,6 +258,14 @@ test("settled audit prose yields bounded evidence-backed finding candidates", ()
 	assert.deepEqual(parsed.candidates[0].evidence, ["src/lib/transports/selection.ts", "src/lib/projections/selectionProjection.ts"]);
 });
 
+test("settled numbered Findings prose reaches the durable candidate stage", () => {
+	const parsed = parseAuditResult(`Verdict: PASS\n\nFindings:\n\n1. Clear Ownership: The selection projection has one canonical owner.\n   - src/lib/projections/selectionProjection.ts\n   - src/lib/transports/selection.ts\n\n2. No Duplicate or Parallel Semantics: No parallel selection derivation was found.\n   - tests/unit/zine-editor/projections/selectionProjection.test.ts\n\nArchitecture Assessment:\nThe design follows SAP.`);
+	assert.equal(parsed.status, "parsed");
+	assert.equal(parsed.candidates.length, 2);
+	assert.equal(parsed.candidates[0].title, "Clear Ownership");
+	assert.equal(parsed.candidates[1].title, "No Duplicate or Parallel Semantics");
+});
+
 test("Pi extracts only the final assistant durable finding handoff", () => {
 	const result = extractAuditExecutionResult([
 		{ role: "assistant", content: "intermediate prose" },
