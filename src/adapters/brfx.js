@@ -1,5 +1,5 @@
 import { discoverLatestWorkItem, establishWork, resolveAmendWorkItem, resolveCurrentWorkItem, restoreWork } from "../control-plane.js";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { access, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { findingMarkdown } from "../core/audit-findings.js";
@@ -7,11 +7,17 @@ import { findingMarkdown } from "../core/audit-findings.js";
 export function createBrfxWorkContext(runner, callbacks = {}) {
 	return {
 		name: "brfx",
-		async establish(input) { return establishWork(input.intent, input.repositoryRoot, runner, input.activeWorkflow, callbacks.onState, callbacks.onEvidence, input.workflowKind, input.timing); },
+		async establish(input) {
+			const governance = await ensureBrfxProject(input.repositoryRoot);
+			const onState = (state) => callbacks.onState?.({ ...state, brfxProject: governance });
+			const state = await establishWork(input.intent, input.repositoryRoot, runner, input.activeWorkflow, onState, callbacks.onEvidence, input.workflowKind, input.timing);
+			return { ...state, brfxProject: governance };
+		},
 		async restore(input) { return restoreWork(input.activeWorkflow, input.workflowKind, input.promptId); },
 		async resolveAmend(input) { return resolveAmendWorkItem(input.activeWorkflow, input.lastCompletedWorkItem); },
 		async resolveCurrent(input) { return resolveCurrentWorkItem(input.activeWorkflow, input.lastCompletedWorkItem, input.command ?? "work"); },
 		async discoverLatest(repositoryRoot) { return discoverLatestWorkItem(repositoryRoot); },
+		async validate(workItem) { return validateBrfxState(runner, workItem?.repositoryRoot ?? process.cwd(), callbacks); },
 		async recordRun(workItem, role = "audit") {
 			if (!workItem?.workItemId) throw new Error("BRFX run persistence requires a Work Item ID");
 			const repositoryRoot = workItem.repositoryRoot ?? process.cwd();
@@ -40,5 +46,45 @@ export function createBrfxWorkContext(runner, callbacks = {}) {
 				return parsed;
 			} finally { await rm(tempRoot, { recursive: true, force: true }); }
 		},
+		async recordAmendment(workItem, amendment) {
+			if (!workItem?.workItemId) throw new Error("BRFX amendment persistence requires a Work Item ID");
+			if (typeof amendment?.slug !== "string" || amendment.slug.trim().length === 0) throw new Error("BRFX amendment persistence requires an amendment slug");
+			if (typeof amendment?.markdown !== "string" || amendment.markdown.trim().length === 0) throw new Error("BRFX amendment persistence requires Markdown content");
+			const tempRoot = await mkdtemp(join(tmpdir(), ".wayfinder-amendment-"));
+			try {
+				const file = join(tempRoot, "amendment.md");
+				await writeFile(file, amendment.markdown, "utf8");
+				const repositoryRoot = workItem.repositoryRoot ?? process.cwd();
+				const args = ["work", "amend", workItem.workItemId, amendment.slug, "--file", file, "--root", repositoryRoot, "--format", "json"];
+				const result = await runner.run("brfx", args, repositoryRoot);
+				if (result.code !== 0) throw new Error(`BRFX work amend failed (exit ${result.code}): ${result.stderr || result.stdout}`);
+				const parsed = parseBrfxJson(result.stdout, "BRFX work amend");
+				callbacks.onEvidence?.({ type: "brfx-amend-command", workItemId: workItem.workItemId, command: ["brfx", ...args], result: parsed });
+				return parsed;
+			} finally { await rm(tempRoot, { recursive: true, force: true }); }
+		},
 	};
+}
+
+async function ensureBrfxProject(repositoryRoot) {
+	const projectPath = join(repositoryRoot, "project.yml");
+	try { await access(projectPath); }
+	catch { return { detected: false, source: undefined }; }
+	const source = await readFile(projectPath, "utf8");
+	if (!/^\s*version\s*:\s*\d+/m.test(source) || !/^\s*applications\s*:/m.test(source)) throw new Error("BRFX project.yml is not a valid project declaration");
+	return { detected: true, source: projectPath };
+}
+
+async function validateBrfxState(runner, repositoryRoot, callbacks) {
+	const args = ["validate", "--root", repositoryRoot, "--format", "json"];
+	const result = await runner.run("brfx", args, repositoryRoot);
+	let parsed;
+	try { parsed = parseBrfxJson(result.stdout, "BRFX validate"); }
+	catch (error) { throw new Error(`BRFX repository validation failed (exit ${result.code}): ${result.stderr || error.message}`); }
+	callbacks.onEvidence?.({ type: "brfx-validation", repositoryRoot, command: ["brfx", ...args], result: parsed });
+	return { ...parsed, valid: result.code === 0 && parsed.final_status === "success" };
+}
+
+function parseBrfxJson(value, label) {
+	try { return JSON.parse(value); } catch { throw new Error(`${label} returned non-JSON output`); }
 }

@@ -27,6 +27,7 @@ function makePi(options = {}) {
 			if (options.exec) return options.exec(command, args, execOptions);
 			if (command === "brfx" && args[0] === "work" && args[1] === "new") seedContents.push(await readFile(args[4], "utf8"));
 			if (command === "brfx" && args[0] === "work" && args[1] === "finding") { seedContents.push(await readFile(args[5], "utf8")); return result(JSON.stringify({ applied_changes: [{ path: `docs/work/${args[2]}/findings/001-${args[3]}.md`, operation: "create_file" }] })); }
+			if (command === "brfx" && args[0] === "work" && args[1] === "amend") { seedContents.push(await readFile(args[5], "utf8")); return result(JSON.stringify({ applied_changes: [{ path: `docs/work/${args[2]}/amendments/001-${args[3]}.md`, operation: "create_file" }] })); }
 			if (command === "brfx" && args[0] === "work" && args[1] === "run") return result(JSON.stringify({ applied_changes: [{ path: `docs/work/${args[2]}/runs/01TEST.yml`, operation: "create_file" }] }));
 			if (command === "brfx") return result(brfxOutput(options.workItemId ?? "WRK-01TEST--bounded"));
 			if (args[0] === "explain") return result("{}");
@@ -243,12 +244,15 @@ test("audit restoration preserves workflow kind", async () => {
 	assert.equal(second.executions.at(-1).args[2], "audit");
 });
 
-test("/amend fails clearly because the installed BRFX CLI has no amendment operation", async () => {
+test("/amend records an amendment through canonical BRFX machinery", async () => {
 	const empty = makePi(); await loadExtension(empty.pi, "amend-empty"); await empty.commands.amend.handler("change", empty.ctx());
 	assert.match(empty.notices[0], /no active or completed Work Item is available/); assert.equal(empty.executions.length, 0);
 	assert.equal(empty.entries.at(-2).data.resolution, "none", JSON.stringify(empty.entries));
 	const h = makePi(); await loadExtension(h.pi, "amend-gap"); await h.commands.work.handler("original", h.ctx()); await h.commands.amend.handler("change", h.ctx());
-	assert.match(h.notices.at(-1), /associated Work Item was resolved successfully/); assert.equal(h.executions.filter((x) => x.command === "brfx").length, 1);
+	assert.match(h.notices.at(-1), /Amendment recorded/);
+	assert.equal(h.executions.filter((x) => x.command === "brfx" && x.args[1] === "new").length, 1);
+	assert.equal(h.executions.filter((x) => x.command === "brfx" && x.args[1] === "amend").length, 1);
+	assert.equal(h.executions.find((x) => x.args[1] === "amend").args[2], "WRK-01TEST--bounded");
 });
 
 test("completed implementation remains the implicit /amend target without creating another Work Item", async () => {
@@ -260,9 +264,10 @@ test("completed implementation remains the implicit /amend target without creati
 	assert.equal(completedState.activeWorkflow, undefined);
 	assert.equal(completedState.lastCompletedWorkItem.workItemId, "WRK-COMPLETED");
 	await h.commands.amend.handler("record the completed task", h.ctx());
-	assert.equal(h.executions.filter((x) => x.command === "brfx").length, brfxCount);
-	assert.match(h.notices.at(-1), /associated Work Item was resolved successfully/);
-	assert.equal(h.entries.at(-2).data.resolution, "completed-workflow");
+	assert.equal(h.executions.filter((x) => x.command === "brfx" && x.args[1] === "new").length, 1);
+	assert.equal(h.executions.filter((x) => x.command === "brfx").length, brfxCount + 2);
+	assert.match(h.notices.at(-1), /Amendment recorded/);
+	assert.equal(h.entries.findLast((entry) => entry.data?.resolution === "completed-workflow")?.data.resolution, "completed-workflow");
 	assert.equal((await h.handlers.tool_call({ toolName: "write", input: {} })).block, true);
 });
 
@@ -277,9 +282,10 @@ test("completed Work Item association survives restoration and the latest comple
 	const third = makePi(); await loadExtension(third.pi, "amend-restore-third");
 	await third.handlers.session_start({}, { sessionManager: { getEntries: () => second.entries } });
 	await third.commands.amend.handler("amend latest", third.ctx());
-	assert.equal(third.executions.filter((x) => x.command === "brfx").length, 0);
-	assert.equal(third.entries.at(-2).data.workItemId, "WRK-SECOND");
-	assert.equal(third.entries.at(-2).data.resolution, "completed-workflow");
+	assert.equal(third.executions.filter((x) => x.command === "brfx" && x.args[1] === "amend").length, 1);
+	assert.equal(third.executions.filter((x) => x.command === "brfx" && x.args[1] === "new").length, 0);
+	assert.equal(third.entries.findLast((entry) => entry.data?.resolution === "completed-workflow")?.data.workItemId, "WRK-SECOND");
+	assert.equal(third.entries.findLast((entry) => entry.data?.resolution === "completed-workflow")?.data.resolution, "completed-workflow");
 });
 
 test("amend resolution prefers a valid unresolved active workflow", async () => {
@@ -304,13 +310,39 @@ test("repository fallback resolves the greatest canonical Work Item ULID", async
 	assert.match(latest.workItem.workItemId, /^WRK-[A-Za-z0-9]+$/);
 });
 
-test("/amend uses repository fallback after installation without creating a Work Item", async () => {
+test("/amend uses repository fallback without creating a Work Item", async () => {
 	const h = makePi(); await loadExtension(h.pi, "amend-repository-fallback");
 	await h.commands.amend.handler("record the amendment", h.ctx("/home/x24/projects/tiger_radio"));
 	const latest = await discoverLatestWorkItem("/home/x24/projects/tiger_radio");
-	assert.equal(h.executions.filter((x) => x.command === "brfx").length, 0);
-	assert.match(h.notices.at(-1), /associated Work Item was resolved successfully/);
-	assert.equal(h.entries.at(-2).data.workItemId, latest.workItem.workItemId);
+	assert.equal(h.executions.filter((x) => x.command === "brfx" && x.args[1] === "new").length, 0);
+	assert.equal(h.executions.filter((x) => x.command === "brfx" && x.args[1] === "amend").length, 1);
+	assert.match(h.notices.at(-1), /Amendment recorded/);
+	assert.equal(h.entries.findLast((entry) => entry.data?.commandKind === "amend")?.data.workItemId, latest.workItem.workItemId);
+});
+
+test("BRFX project repositories are detected and validated before Work Item flow", async () => {
+	const root = await mkdtemp(join(tmpdir(), "wayfinder-brfx-project-"));
+	try {
+		await writeFile(join(root, "project.yml"), "version: 1\napplications:\n  api:\n    type: phoenix\n", "utf8");
+		const h = makePi({ exec: (command, args) => {
+			if (command === "brfx" && args[0] === "validate") return result(JSON.stringify({ final_status: "success", applied_changes: [] }));
+			if (command === "brfx" && args[1] === "new") return result(brfxOutput());
+			return args[0] === "explain" ? result("{}") : result("assembled");
+		} });
+		await loadExtension(h.pi, "brfx-project-detected"); await h.commands.work.handler("project work", h.ctx(root));
+		assert.equal(h.executions.some((call) => call.command === "brfx" && call.args[0] === "validate"), true);
+		assert.equal(h.entries.find((entry) => entry.customType === "brfx-sextant-control-plane-state").data.brfxProject.detected, true);
+	} finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test("BRFX amendment failure fails closed without creating a Work Item", async () => {
+	const h = makePi({ exec: (command, args) => {
+		if (command === "brfx" && args[1] === "new") return result(brfxOutput());
+		if (command === "brfx" && args[1] === "amend") return result("failed", 2, "amend unavailable");
+		return args[0] === "explain" ? result("{}") : result("assembled");
+	} });
+	await loadExtension(h.pi, "amend-failure"); await h.commands.work.handler("original", h.ctx()); await h.commands.amend.handler("change", h.ctx());
+	assert.match(h.notices.at(-1), /amend failed/); assert.equal(h.executions.filter((x) => x.args[1] === "new").length, 1); assert.equal(h.executions.filter((x) => x.args[1] === "amend").length, 1);
 });
 
 test("restored state distinguishes workflows and completed implement does not leak audit mutation", async () => {

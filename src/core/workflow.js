@@ -93,7 +93,15 @@ export function createWayfinderCore({ workContext, architectureContext, agentExe
 						context.onEvidence?.({ type: "audit-finding-persistence-failed", workItemId: task.workItem?.workItemId, finding, error: error.message, verificationState: verificationResult.status });
 					}
 				}
-				auditPersistence = { ...eligible, parseStatus: parsed.status, persisted, persistedKeys: [...already], rejected, finalFindingCount: persisted.length, persistenceFailed: rejected.some((entry) => String(entry.reason).includes("persistence failed")), verificationState: verificationResult.status };
+				if (persisted.length > 0 && typeof workContext.validate === "function") {
+					try {
+						const validation = await workContext.validate(task.workItem);
+						context.onEvidence?.({ type: "audit-brfx-validation", workItemId: task.workItem?.workItemId, result: validation });
+					} catch (error) {
+						rejected.push({ accepted: false, reason: `BRFX control-plane validation failed: ${error.message}` });
+					}
+				}
+				auditPersistence = { ...eligible, parseStatus: parsed.status, persisted, persistedKeys: [...already], rejected, finalFindingCount: persisted.length, persistenceFailed: rejected.some((entry) => /persistence failed|validation failed/.test(String(entry.reason))), verificationState: verificationResult.status };
 				context.onEvidence?.({ type: "audit-finding-persistence", workItemId: task.workItem?.workItemId, parseStatus: parsed.status, rawCandidateCount: parsed.rawCandidateCount, acceptedCount: eligible.eligible.length, rejected, finalFindingCount: persisted.length, verificationState: verificationResult.status });
 			}
 			const auditResultIncomplete = task.workflowKind === "audit" && auditPersistence?.parseStatus !== "parsed";

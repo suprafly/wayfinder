@@ -40,7 +40,7 @@ The package manifest exposes `extensions/` through Pi's supported `pi` package m
 
 `/finding <slug>\n<markdown>` records concise Markdown against the active or most recently completed canonical BRFX Work Item. It delegates to `brfx work finding`; Wayfinder does not choose the destination or local finding number and never writes under `docs/work/.../findings/` directly.
 
-`/amend <intent>` resolves the Work Item associated with the active workflow or most recently completed workflow, then falls back to the greatest canonical BRFX Work Item ULID under the current repository's `docs/work/` when a new Pi session has no Wayfinder entries. It then enters the BRFX amendment boundary. The installed BRFX CLI currently exposes `work new`, `work finding`, and `work run`, but no supported amendment operation, so this command reports that capability gap without creating or modifying amendment files. It does not create a Work Item.
+`/amend <slug>\n<markdown>` resolves the associated Work Item or the greatest canonical BRFX Work Item fallback, then delegates to `brfx work amend --format json`. BRFX owns amendment numbering and destination; Wayfinder never creates a replacement Work Item or writes `amendments/` directly.
 
 Examples:
 
@@ -53,6 +53,8 @@ Examples:
 ```
 
 ## Flow and contracts
+
+BRFX-governed repositories are recognized from a valid repository-owned `project.yml`. Wayfinder records that governance context, uses BRFX for Work Items, runs, findings, and amendments, and invokes `brfx validate --root <repo> --format json` after durable control-plane persistence. Validation results remain distinct from product and architecture verification; pre-existing BRFX validation failures stay visible as evidence.
 
 `/implement` preserves the command argument byte-for-byte in a temporary seed, invokes `brfx work new <deterministic-slug> --seed <temp> --root <repo> --format json`, and recovers the Work Item ID and canonical seed only from BRFX's `applied_changes` JSON. BRFX is the sole creator of Work Item files. Repeating an intent creates a new Work Item because the installed CLI has no locate command and `work new` creates a fresh ID for an existing slug.
 
@@ -95,4 +97,4 @@ After installing this generic package, in a Tiger Radio checkout:
 
 Do not add Tiger Radio paths or semantics to this package.
 
-Remaining scope: supported BRFX amendment lifecycle, explicit Work Item selection for ambiguous future histories, stronger arbitrary-shell enforcement, and a true prompt-replacement primitive if Pi adds one. `/assemble` performs and persists orientation plus Sextant assembly but does not create a Work Item or start a governed model turn. `/audit` remains permanently read-only after transition, including its setup-failure path.
+Remaining scope: explicit Work Item selection for ambiguous future histories, stronger arbitrary-shell enforcement, and a true prompt-replacement primitive if Pi adds one. `/assemble` performs and persists orientation plus Sextant assembly but does not create a Work Item or start a governed model turn. `/audit` remains permanently read-only after transition, including its setup-failure path.

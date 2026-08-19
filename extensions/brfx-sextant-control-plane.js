@@ -223,10 +223,16 @@ export default function (pi) {
 
 	async function establish(kind, intent, ctx, runtime) {
 		let state = await referenceStack(ctx).workContext.establish({ intent, repositoryRoot: ctx.cwd, activeWorkflow, workflowKind: kind, timing: runtime?.timing });
+		if (state.brfxProject?.detected && typeof referenceStack(ctx).workContext.validate === "function") {
+			const validation = await referenceStack(ctx).workContext.validate({ ...state, repositoryRoot: ctx.cwd });
+			state = { ...state, brfxProject: { ...state.brfxProject, validation } };
+			persistState(state);
+		}
 		if (kind === "audit" && !state.auditRunRecorded) {
 			const workContext = referenceStack(ctx).workContext;
 			if (typeof workContext.recordRun !== "function") throw new ControlPlaneError("BRFX audit provenance is unavailable; audit remains closed.");
 			await workContext.recordRun({ ...state, repositoryRoot: ctx.cwd }, "audit");
+			if (state.brfxProject?.detected && typeof workContext.validate === "function") await workContext.validate({ ...state, repositoryRoot: ctx.cwd });
 			state = { ...state, auditRunRecorded: true };
 			persistState(state);
 		}
@@ -246,6 +252,7 @@ export default function (pi) {
 		const workContext = referenceStack(ctx).workContext;
 		if (typeof workContext.recordFinding !== "function") throw new ControlPlaneError("BRFX finding persistence is unavailable; no finding was recorded.");
 		const result = await workContext.recordFinding({ ...resolution.workItem, repositoryRoot: ctx.cwd }, { slug, markdown });
+		if (typeof workContext.validate === "function") await workContext.validate({ ...resolution.workItem, repositoryRoot: ctx.cwd });
 		recordEvidence({ commandKind: "finding", workItemId: resolution.workItem.workItemId, slug, result });
 		const path = result?.applied_changes?.find((change) => change.operation === "create_file")?.path;
 		ctx.ui.notify(`Finding recorded for ${resolution.workItem.workItemId}${path ? ` at ${path}` : "."}`, "info");
@@ -284,6 +291,10 @@ export default function (pi) {
 		const runtime = startTiming(kind, ctx, activeWorkflow?.workflowKind === kind && activeWorkflow.timing?.status === "active" ? activeWorkflow.timing : undefined);
 		try {
 			if (kind === "amend") {
+				const lines = String(intent ?? "").split(/\r?\n/);
+				const slug = (lines.length > 1 ? lines.shift() : intent)?.trim();
+				const markdown = (lines.length > 0 ? lines.join("\n") : intent)?.trim();
+				if (!slug || !markdown) throw new ControlPlaneError("/amend requires an amendment slug on the first line and Markdown content after it.");
 				let resolution;
 				try {
 					try {
@@ -307,7 +318,18 @@ export default function (pi) {
 					resolution: resolution.source,
 					mutationPolicy: MUTATION_POLICIES.AMEND,
 				});
-				throw new ControlPlaneError("The associated Work Item was resolved successfully, but the installed BRFX CLI does not expose a supported amendment operation. No amendment was recorded and mutation remains closed.");
+				const workContext = referenceStack(ctx).workContext;
+				if (typeof workContext.recordAmendment !== "function") throw new ControlPlaneError("BRFX amendment persistence is unavailable; no amendment was recorded.");
+				const result = await workContext.recordAmendment({ ...resolution.workItem, repositoryRoot: ctx.cwd }, { slug, markdown });
+				if (typeof workContext.validate === "function") await workContext.validate({ ...resolution.workItem, repositoryRoot: ctx.cwd });
+				recordEvidence({ commandKind: "amend", workItemId: resolution.workItem.workItemId, slug, result, persistence: "brfx" });
+				const path = result?.applied_changes?.find((change) => change.operation === "create_file")?.path;
+				if (runtime) {
+					runtime.state = { ...(lastCompletedWorkItem ?? {}), ...resolution.workItem, workflowKind: "amend", intent, status: "completed", workflowState: "complete" };
+					finishTiming(runtime, "completed");
+				}
+				ctx.ui.notify(`Amendment recorded for ${resolution.workItem.workItemId}${path ? ` at ${path}` : "."}`, "info");
+				return;
 			}
 			if (kind === "work") {
 				const state = await establish(kind, intent, ctx, runtime);
