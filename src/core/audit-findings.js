@@ -18,6 +18,39 @@ function safeEvidence(value) {
 	return value.map((item) => item.trim());
 }
 
+function proseEvidence(source) {
+	const values = [];
+	for (const match of source.matchAll(/`([^`]+)`/g)) values.push(match[1]);
+	for (const match of source.matchAll(/\b(?:src|tests|docs|config|extensions|lib|app|packages|scripts|\.github)\/[A-Za-z0-9_./@-]+/g)) values.push(match[0]);
+	return [...new Set(values.map((value) => value.replace(/[),.;:]+$/, "")).filter((value) => value.includes("/") && !hasPathEscape(value)))].slice(0, MAX_EVIDENCE);
+}
+
+function durableSectionTitle(value) {
+	const title = value.replace(/^\s*\d+[.)]\s*/, "").replace(/\s+/g, " ").trim();
+	if (!title || /^(verdict|summary|recommendations?|validation|limitations?|commit message|architecture orientation)/i.test(title)) return undefined;
+	if (!/(ownership|boundary|coverage|canonical|duplicate|parallel|semantic|architecture|contract|violation|test|behavior|separation|conforms?)/i.test(title)) return undefined;
+	return title;
+}
+
+export function extractProseAuditFindings(source) {
+	const findingsMarker = source.match(/^\s*(?:#{1,6}\s*)?findings\s*:?\s*$/im);
+	if (!findingsMarker) return [];
+	const report = source.slice(findingsMarker.index + findingsMarker[0].length);
+	const headings = [...report.matchAll(/^#{2,6}\s+(.+?)\s*$/gm)];
+	const candidates = [];
+	for (let index = 0; index < headings.length; index += 1) {
+		const title = durableSectionTitle(headings[index][1]);
+		if (!title) continue;
+		const start = headings[index].index + headings[index][0].length;
+		const end = headings[index + 1]?.index ?? report.length;
+		const body = report.slice(start, end).replace(/\s+/g, " ").trim();
+		const evidence = proseEvidence(report.slice(start, end));
+		if (!body || evidence.length === 0) continue;
+		candidates.push({ title, conclusion: body.slice(0, MAX_CONCLUSION_LENGTH), evidence, durable: true });
+	}
+	return candidates;
+}
+
 function hasPathEscape(value) {
 	return value.startsWith("/") || /^[A-Za-z]:[\\/]/.test(value) || value.split(/[\\/]/).includes("..");
 }
@@ -28,7 +61,11 @@ export function parseAuditResult(value) {
 	if (value && typeof value === "object" && value.durableFindingCandidates !== undefined) return validateAuditResult(value);
 	if (typeof source !== "string") return { status: "malformed", reason: "audit result did not contain text or a structured result", candidates: [], rawCandidateCount: 0 };
 	const marker = source.indexOf(AUDIT_FINDINGS_MARKER);
-	if (marker < 0) return { status: "missing", reason: `missing ${AUDIT_FINDINGS_MARKER} section`, candidates: [], rawCandidateCount: 0 };
+	if (marker < 0) {
+		const prose = extractProseAuditFindings(source);
+		if (prose.length > 0) return validateAuditResult({ durableFindingCandidates: prose });
+		return { status: "missing", reason: `missing ${AUDIT_FINDINGS_MARKER} section`, candidates: [], rawCandidateCount: 0 };
+	}
 	const body = source.slice(marker + AUDIT_FINDINGS_MARKER.length).trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```\s*$/, "");
 	try {
 		const parsed = JSON.parse(body);
@@ -66,7 +103,7 @@ export function validateAuditResult(result) {
 		const normalized = JSON.stringify([candidate.title.trim(), candidate.conclusion.trim(), evidence]);
 		if (seen.has(normalized)) { rejected.push(reject(candidate, "duplicate finding")); continue; }
 		seen.add(normalized);
-		accepted.push({ title: candidate.title.trim(), conclusion: candidate.conclusion.trim(), evidence, ...(typeof candidate.severity === "string" ? { severity: candidate.severity } : {}), ...(typeof candidate.category === "string" ? { category: candidate.category } : {}) });
+		accepted.push({ title: candidate.title.trim(), conclusion: candidate.conclusion.trim(), evidence, durable: true, ...(typeof candidate.severity === "string" ? { severity: candidate.severity } : {}), ...(typeof candidate.category === "string" ? { category: candidate.category } : {}) });
 	}
 	if (candidates.length > MAX_FINDINGS) for (const candidate of candidates.slice(MAX_FINDINGS)) rejected.push(reject(candidate, `finding count exceeds ${MAX_FINDINGS}`));
 	return { status: "parsed", candidates: accepted, rejected, rawCandidateCount: candidates.length };

@@ -17,11 +17,14 @@ const brfxOutput = (id = "WRK-01TEST--bounded") => JSON.stringify({ applied_chan
 
 function makePi(options = {}) {
 	const handlers = {}, commands = {}, entries = [], executions = [], notices = [], statuses = [], seedContents = [], toolOverrides = {};
+	let activeTools = options.activeTools ?? ["read", "grep", "find", "ls", "bash", "edit", "write"];
 	const pi = {
 		on: (name, handler) => { handlers[name] = handler; },
 		registerCommand: (name, command) => { commands[name] = command; },
 		appendEntry: (customType, data) => entries.push({ type: "custom", customType, data }),
 		sendUserMessage: async (prompt) => { pi.messages.push(prompt); },
+		getActiveTools: () => [...activeTools],
+		setActiveTools: (names) => { activeTools = [...names]; },
 		messages: [],
 		exec: async (command, args, execOptions) => {
 				executions.push({ command, args, options: execOptions });
@@ -39,7 +42,7 @@ function makePi(options = {}) {
 		pi.registerTool = (tool) => { toolOverrides[tool.name] = tool; };
 		pi.getToolDefinition = (name) => ({ name, parameters: { type: "object" }, execute: async () => { pi.originalToolExecutions = (pi.originalToolExecutions ?? 0) + 1; return { content: [{ type: "text", text: "executed" }] }; } });
 	}
-	return { pi, handlers, commands, entries, executions, notices, statuses, seedContents, toolOverrides, messages: pi.messages, ctx: (cwd = "/repo") => ({ cwd, signal: undefined, ...(options.modelContext ?? {}), ui: { notify: (message) => notices.push(message), ...(options.status ? { setStatus: (_key, value) => statuses.push(value) } : {}) } }) };
+	return { pi, handlers, commands, entries, executions, notices, statuses, seedContents, toolOverrides, messages: pi.messages, get activeTools() { return activeTools; }, ctx: (cwd = "/repo") => ({ cwd, signal: undefined, ...(options.modelContext ?? {}), ui: { notify: (message) => notices.push(message), ...(options.status ? { setStatus: (_key, value) => statuses.push(value) } : {}) } }) };
 }
 
 async function loadExtension(pi, suffix) {
@@ -247,6 +250,14 @@ test("existing durable finding handoff validates without a Wayfinder-specific en
 	assert.equal(parseAuditResult("DURABLE_FINDINGS_JSON\n{bad}").status, "malformed");
 });
 
+test("settled audit prose yields bounded evidence-backed finding candidates", () => {
+	const parsed = parseAuditResult(`Verdict: PASS\n\nFindings\n\n### 1. Clear ownership boundary\n\nActions delegate mechanics to transport and projection owns interpretation. Evidence: \`src/lib/transports/selection.ts\`, \`src/lib/projections/selectionProjection.ts\`.\n\n### 2. No parallel semantics\n\nNo duplicate selection derivation was found. Evidence: tests/unit/zine-editor/projections/selectionProjection.test.ts`);
+	assert.equal(parsed.status, "parsed");
+	assert.equal(parsed.candidates.length, 2);
+	assert.equal(parsed.candidates[0].durable, true);
+	assert.deepEqual(parsed.candidates[0].evidence, ["src/lib/transports/selection.ts", "src/lib/projections/selectionProjection.ts"]);
+});
+
 test("Pi extracts only the final assistant durable finding handoff", () => {
 	const result = extractAuditExecutionResult([
 		{ role: "assistant", content: "intermediate prose" },
@@ -267,6 +278,29 @@ test("audit mutation circuit breaker spans filenames and tool kinds", async () =
 	assert.match(first.reason, /DURABLE_FINDINGS_JSON/); assert.match(second.reason, /another filename/); assert.equal(third.terminate, true); assert.equal(aborted, 1);
 	const evidence = h.entries.filter((entry) => entry.customType === "brfx-sextant-control-plane" && entry.data.type === "blocked-repository-mutation");
 	assert.deepEqual(evidence.map((entry) => entry.data.count), [1, 2, 3]); assert.equal(evidence.at(-1).data.circuitBreaker.status, "exhausted");
+});
+
+test("audit removes mutation tools for the agent and settles without a persistence turn", async () => {
+	const h = makePi(); await loadExtension(h.pi, "audit-read-only-capability-surface");
+	await h.commands.audit.handler("inspect", h.ctx());
+	assert.deepEqual(h.activeTools, ["read", "grep", "find", "ls"]);
+	assert.equal(h.activeTools.includes("write"), false);
+	assert.equal(h.activeTools.includes("edit"), false);
+	assert.equal(h.activeTools.includes("bash"), false);
+	await h.handlers.agent_end({ messages: [{ role: "assistant", content: "Verdict: PASS\n\nFindings\n\n### Clear ownership boundary\n\nThe canonical owner is explicit. Evidence: `src/owner.ts`." }] });
+	await h.handlers.agent_settled({}, h.ctx());
+	assert.equal(h.messages.length, 1);
+	assert.deepEqual(h.activeTools, ["read", "grep", "find", "ls", "bash", "edit", "write"]);
+	const state = h.entries.filter((entry) => entry.customType === "brfx-sextant-control-plane-state").at(-1).data.lastCompletedWorkItem;
+	assert.equal(state.auditPersistence.finalFindingCount, 1);
+	assert.equal(h.executions.filter((call) => call.args[1] === "finding").length, 1);
+});
+
+test("implement retains mutation tools after audit capability restriction support is installed", async () => {
+	const h = makePi(); await loadExtension(h.pi, "implement-capability-surface");
+	await h.commands.implement.handler("change", h.ctx());
+	assert.equal(h.activeTools.includes("write"), true);
+	assert.equal(h.activeTools.includes("edit"), true);
 });
 
 test("repository semantic prompts delegate Concept discovery to the harness", async () => {
@@ -760,9 +794,7 @@ test("governed verification runs after the model turn, grounds the follow-up, an
 		assert.equal(h.messages.length, 1);
 		await h.handlers.agent_end({ messages: [{ role: "assistant", content: "DURABLE_FINDINGS_JSON\n[]" }] });
 		await h.handlers.agent_settled({}, h.ctx(root));
-		assert.equal(h.messages.length, 2);
-		assert.match(h.messages[1], /check: PASS/);
-		assert.match(h.messages[1], /Do not upgrade NOT_RUN to PASS/);
+		assert.equal(h.messages.length, 1);
 		assert.equal((await h.handlers.tool_call({ toolName: "write", input: {} })).block, true);
 		await h.handlers.agent_settled({}, h.ctx(root));
 		const state = h.entries.filter((entry) => entry.customType === "brfx-sextant-control-plane-state").at(-1).data;
@@ -881,13 +913,14 @@ test("workflow core owns authoritative verification after agent execution", asyn
 	assert.equal(skipped.workflowState, "failed");
 	assert.equal(calls.length, 1);
 	const incomplete = await core.completeExecution(task, { status: "completed", adapter: "fake", assistant_text: "PASS" }, { state: {} });
-	assert.equal(incomplete.workflowState, "unverified"); assert.equal(incomplete.verification.status, "not_run"); assert.equal(calls.length, 1);
+	assert.equal(incomplete.workflowState, "verification_complete"); assert.equal(incomplete.verification.status, "completed"); assert.equal(calls.length, 2);
 });
 
 test("verified audit records accepted findings through WorkContext and restoration skips duplicates", async () => {
 	const recorded = [];
 	const core = createWayfinderCore({
-		workContext: { establish: async () => ({ workItemId: "WRK-FIND", seedPath: "/repo/seed.md" }), recordFinding: async (_work, finding) => { recorded.push(finding); return { id: `F-${recorded.length}` }; } },
+		workContext: { establish: async () => ({ workItemId: "WRK-FIND", seedPath: "/repo/seed.md" }) },
+		finding: { execute: async (_work, finding) => { recorded.push(finding); return { id: `F-${recorded.length}` }; } },
 		architectureContext: { orient: async () => ({ projection: "orientation" }), assemble: async () => ({ prompt: "prompt" }) },
 		agentExecution: { capabilities: () => ({}), start: async () => ({ status: "completed" }) },
 		verification: createWayfinderVerificationPort(async () => ({ status: "completed", overall_result: "PASS", phases: [] })),
@@ -905,7 +938,8 @@ test("verified audit records accepted findings through WorkContext and restorati
 test("audit persists multiple durable conclusions independently even when verification fails", async () => {
 	const recorded = [];
 	const core = createWayfinderCore({
-		workContext: { establish: async () => ({ workItemId: "WRK-MULTI", seedPath: "/repo/seed.md" }), recordFinding: async (_work, finding) => { recorded.push(finding); return { path: `findings/${recorded.length}.md` }; } },
+		workContext: { establish: async () => ({ workItemId: "WRK-MULTI", seedPath: "/repo/seed.md" }) },
+		finding: { execute: async (_work, finding) => { recorded.push(finding); return { path: `findings/${recorded.length}.md` }; } },
 		architectureContext: { orient: async () => ({ projection: "orientation" }), assemble: async () => ({ prompt: "prompt" }) },
 		agentExecution: { capabilities: () => ({}), start: async () => ({ status: "completed" }) },
 		verification: createWayfinderVerificationPort(async () => ({ status: "failed", overall_result: "FAIL", phases: [] })),

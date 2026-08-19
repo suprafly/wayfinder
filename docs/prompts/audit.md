@@ -21,7 +21,7 @@ Wayfinder owns configured repository verification after the governed audit turn.
 
 Do not edit, write, delete, rename, format, generate, or otherwise mutate repository files. Do not run mutating commands. Do not perform opportunistic cleanup. Do not create, modify, or supersede an ADR without explicit human approval. Do not create a Work Item; the control plane owns that lifecycle.
 
-Repository mutation remains forbidden throughout this audit. Do not write an audit report or finding file, learn BRFX paths, or search `docs/work/` for a persistence route. After any blocked write/edit, do not try another filename or format; complete the audit response instead. Include a bounded `DURABLE_FINDINGS_JSON` section in the final response using the existing handoff convention:
+At completion, return any compact evidence-backed conclusions that are durable enough for the associated Work Item. Do not create, edit, or persist files; Wayfinder owns finding persistence. If the existing structured handoff is available, include a bounded `DURABLE_FINDINGS_JSON` section in the final response using this convention:
 
 `DURABLE_FINDINGS_JSON`
 `[{"title":"...","conclusion":"...","evidence":["path/to/file"],"durable":true}]`

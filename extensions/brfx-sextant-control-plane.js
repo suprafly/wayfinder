@@ -12,7 +12,6 @@ import {
 	elapsedForTiming,
 	formatElapsed,
 	runVerification,
-	formatVerificationResults,
 } from "../src/control-plane.js";
 import { createWayfinderReferenceStack } from "../src/composition-root.js";
 import { createWayfinderVerificationPort } from "../src/core/verification.js";
@@ -27,6 +26,7 @@ export default function (pi) {
 	let blockedAuditMutationCount = 0;
 	let blockedAuditMutationKinds = new Set();
 	const MAX_BLOCKED_AUDIT_MUTATIONS = 3;
+	const MUTATION_TOOL_NAMES = new Set(["write", "edit", "patch", "bash"]);
 	installMutationToolOverrides();
 
 	function installMutationToolOverrides() {
@@ -114,6 +114,7 @@ export default function (pi) {
 	};
 	const finishTiming = (runtime, status, reason, notify = true) => {
 		if (!runtime?.timing) return;
+		restoreAuditTools(runtime);
 		clearTimingTimer();
 		const timing = finishWorkflowTiming(runtime.timing, status);
 		runtime.timing = timing;
@@ -126,6 +127,18 @@ export default function (pi) {
 		const findingSuffix = runtime.kind === "audit" && runtime.state?.auditPersistence ? ` · ${runtime.state.auditPersistence.finalFindingCount ?? 0} findings${runtime.state.auditPersistence.finalFindingCount === 1 ? " recorded" : ""}` : "";
 		if (notify && runtime.ctx?.ui?.notify) runtime.ctx.ui.notify(`Wayfinder · ${runtime.kind} · ${formatElapsed(timing.elapsed_ms)} · ${status === "failed" && outcome !== "verification failed" ? "failed" : outcome}${findingSuffix}`, status === "failed" || outcome === "verification failed" ? "error" : "info");
 		if (timingRuntime === runtime) timingRuntime = undefined;
+	};
+	const restrictAuditTools = (runtime) => {
+		if (!runtime || runtime.kind !== "audit" || typeof pi.getActiveTools !== "function" || typeof pi.setActiveTools !== "function") return;
+		runtime.auditToolNamesBefore = pi.getActiveTools();
+		runtime.auditToolNames = runtime.auditToolNamesBefore.filter((name) => !MUTATION_TOOL_NAMES.has(name));
+		pi.setActiveTools(runtime.auditToolNames);
+		runtime.auditToolsRestricted = true;
+	};
+	const restoreAuditTools = (runtime) => {
+		if (!runtime?.auditToolsRestricted || typeof pi.setActiveTools !== "function") return;
+		pi.setActiveTools(runtime.auditToolNamesBefore ?? []);
+		runtime.auditToolsRestricted = false;
 	};
 
 	const persistState = (state) => {
@@ -187,15 +200,11 @@ export default function (pi) {
 			timingRuntime.state = completion.state;
 			timingRuntime.timing = timingRuntime.state.timing;
 			timingRuntime.state = updatePhase(timingRuntime, timingRuntime.state, "verification", "end");
-			if (timingRuntime.state.verification?.status !== "not_configured") {
-				timingRuntime.verificationReportSent = true;
-				await pi.sendUserMessage(formatVerificationResults(timingRuntime.state.verification), { deliverAs: "followUp", expandPromptTemplates: false });
-				return;
-			}
+			timingRuntime.verificationReportSent = true;
 		}
 		const verificationStatus = timingRuntime.state?.verification?.status ?? "not_configured";
 		const failed = verificationStatus === "failed";
-		const auditIncomplete = timingRuntime.kind === "audit" && timingRuntime.state?.auditPersistence?.parseStatus !== "parsed";
+		const auditIncomplete = timingRuntime.kind === "audit" && timingRuntime.state?.auditPersistence?.parseStatus === "malformed";
 		const findingPersistenceFailed = timingRuntime.kind === "audit" && timingRuntime.state?.auditPersistence?.persistenceFailed;
 		const verified = !auditIncomplete && (verificationStatus === "completed" || verificationStatus === "passed");
 		const incompleteExecution = timingRuntime.state?.execution?.status !== "completed";
@@ -281,6 +290,7 @@ export default function (pi) {
 			blockedAuditMutationKinds = new Set();
 		}
 		const assembled = await orientAssemble(kind, state, promptId, ctx, runtime);
+		restrictAuditTools(runtime);
 		state = updatePhase(runtime, assembled.state, "governed_model_turn", "start");
 		state = await transitionToGovernedTurn(assembled.prompt, assembled.state, { sendUserMessage: (prompt, options) => pi.sendUserMessage(prompt, options) }, persistState, recordEvidence, referenceStack(ctx).agentExecution);
 		if (runtime) { runtime.state = state; runtime.timing = state.timing; runtime.governed = true; }
