@@ -21,12 +21,39 @@ export function proposalFingerprint(proposal) {
 
 export function parseAdrProposal(value) {
 	const text = typeof value === "string" ? value : value?.assistant_text ?? "";
-	const marker = text.indexOf(ADR_PROPOSAL_MARKER);
-	if (marker < 0) throw new Error(`Agent result did not contain ${ADR_PROPOSAL_MARKER}`);
-	const candidate = text.slice(marker + ADR_PROPOSAL_MARKER.length).trim().replace(/^```(?:json)?\s*/i, "").replace(/```\s*$/, "");
-	let raw;
-	try { raw = JSON.parse(candidate); } catch { throw new Error(`${ADR_PROPOSAL_MARKER} was not valid JSON`); }
+	const searchText = text.includes(ADR_PROPOSAL_MARKER) ? text.slice(text.indexOf(ADR_PROPOSAL_MARKER) + ADR_PROPOSAL_MARKER.length) : text;
+	const candidates = boundedJsonObjects(searchText);
+	if (candidates.length === 0) throw new Error("ADR result was not valid JSON");
+	if (candidates.length > 1) throw new Error("ADR result was ambiguous: multiple JSON objects were found");
+	const raw = candidates[0];
 	return normalizeAdrProposal(raw);
+}
+
+function boundedJsonObjects(text) {
+	const objects = [];
+	for (let start = text.indexOf("{"); start >= 0; start = text.indexOf("{", start + 1)) {
+		let depth = 0;
+		let inString = false;
+		let escaped = false;
+		for (let index = start; index < text.length; index += 1) {
+			const character = text[index];
+			if (inString) {
+				if (escaped) escaped = false;
+				else if (character === "\\") escaped = true;
+				else if (character === '"') inString = false;
+				continue;
+			}
+			if (character === '"') { inString = true; continue; }
+			if (character === "{") depth += 1;
+			if (character === "}" && --depth === 0) {
+				try { objects.push({ start, end: index + 1, value: JSON.parse(text.slice(start, index + 1)) }); } catch {}
+				break;
+			}
+		}
+	}
+	return objects
+		.filter((candidate, index, all) => !all.some((other, otherIndex) => otherIndex !== index && other.start <= candidate.start && other.end >= candidate.end && (other.start < candidate.start || other.end > candidate.end)))
+		.map((candidate) => candidate.value);
 }
 
 export function normalizeAdrProposal(raw) {

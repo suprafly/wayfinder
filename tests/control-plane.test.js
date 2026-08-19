@@ -1058,6 +1058,40 @@ test("ADR proposal parsing is bounded, provider-neutral, and classifies no-ADR o
 	assert.throws(() => normalizeAdrProposal({ classification: "NEW_ADR_WARRANTED" }), /missing required field "reasoning"/);
 });
 
+test("ADR extraction accepts one raw or fenced terminal object and fails closed on ambiguity", async () => {
+	const terminalResults = [
+		"Based on the repository evidence, existing authority already governs the decision.\n\n{" +
+			"\"classification\":\"EXISTING_ADR_GOVERNS\",\"reasoning\":\"ADR-0003 and ADR-0008 already govern the boundary.\"}",
+		"```json\n{\n  \"classification\": \"NO_ADR_WARRANTED\",\n  \"reasoning\": \"This is implementation detail rather than architectural authority.\"\n}\n```",
+	];
+	for (const [index, assistantText] of terminalResults.entries()) {
+		const h = makePi(); await loadExtension(h.pi, `adr-raw-terminal-${index}`);
+		await h.commands.adr.handler("Determine whether existing authority governs this decision.", h.ctx());
+		await h.handlers.agent_end({ messages: [{ role: "assistant", content: assistantText }] });
+		await h.handlers.agent_settled({}, h.ctx());
+		const state = h.entries.filter((entry) => entry.customType === "brfx-sextant-control-plane-state").at(-1).data;
+		assert.equal(state.activeWorkflow, undefined);
+		assert.equal(state.lastCompletedWorkItem.proposal.classification, index === 0 ? "EXISTING_ADR_GOVERNS" : "NO_ADR_WARRANTED");
+		assert.equal(state.lastCompletedWorkItem.approvalState, "not_applicable");
+		assert.equal(h.executions.some((call) => call.command === "brfx" && call.args[0] === "adr" && call.args[1] === "new"), false);
+		assert.equal(h.notices.some((notice) => /could not be formed|error/i.test(notice)), false);
+	}
+
+	const legacy = parseAdrProposal(`${ADR_PROPOSAL_MARKER}\n\n{"classification":"EXISTING_ADR_GOVERNS","reasoning":"Existing authority governs this decision."}`);
+	assert.equal(legacy.classification, "EXISTING_ADR_GOVERNS");
+	assert.throws(() => parseAdrProposal('{"classification":"NO_ADR_WARRANTED","reasoning":"first"}\n{"classification":"EXISTING_ADR_GOVERNS","reasoning":"second"}'), /ambiguous/i);
+	assert.throws(() => parseAdrProposal("Investigation complete.\n{malformed}"), /not valid JSON/);
+});
+
+test("ADR-worthy raw JSON still enters pending approval and fingerprints normalized semantics", async () => {
+	const workflow = createAdrProposalWorkflow({ workContext: {} });
+	const completed = await workflow.complete({ workItemId: "WRK-ADR" }, JSON.stringify({ classification: "NEW_ADR_WARRANTED", reasoning: "Evidence supports this proposal.", title: "Canonical boundary", decision_summary: "Use one boundary", id: "ADR-9999", date: "2099-01-01", project: "foreign", status: "accepted" }));
+	assert.equal(completed.approvalEligible, true);
+	assert.equal(completed.proposal.classification, "NEW_ADR_WARRANTED");
+	assert.equal(completed.proposalFingerprint, proposalFingerprint(completed.proposal));
+	assert.equal(Object.hasOwn(completed.proposal, "id"), false);
+});
+
 test("ADR classification controls approval eligibility and semantic fingerprints ignore model metadata", async () => {
 	const workflow = createAdrProposalWorkflow({ workContext: {} });
 	for (const classification of ["NEW_ADR_WARRANTED", "SPECIALIZE_EXISTING", "SUPERSESSION_CANDIDATE"]) {
