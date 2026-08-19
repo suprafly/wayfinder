@@ -2,7 +2,15 @@
 
 ![Wayfinder — deterministic BRFX and Sextant control plane](docs/assets/wayfinder-banner-2026-08-18-1403.png)
 
-Reusable Pi package for deterministic BRFX Work Item and Sextant prompt workflows.
+Wayfinder is a pluggable engineering control plane for deterministic work context, architectural governance, agent execution, verification, and evidence.
+
+The current reference stack is:
+
+- Work context: BRFX
+- Architecture context: Sextant
+- Agent execution: Pi with Qwen
+
+Codex and Claude Code are future execution adapters, not separate workflows.
 
 ## Install
 
@@ -26,7 +34,7 @@ The package manifest exposes `extensions/` through Pi's supported `pi` package m
 
 `/assemble <prompt-id>` is the Sextant primitive. It requires the active Work Item, orients the repository, and assembles the requested repository-owned prompt without creating a Work Item or enabling mutation.
 
-`/implement <intent>` is the composed implementation workflow: Work Item → orientation → `implement` assembly → governed Pi turn → implementation mutation policy.
+`/implement <intent>` is the composed implementation workflow: Work Item → orientation → `implement` assembly → governed agent task → implementation mutation policy → Wayfinder verification.
 
 `/audit <intent>` is the composed read-only workflow: Work Item → orientation → `audit` assembly → governed Pi turn → harness verification. Its mutation policy remains closed throughout, including verification. The repository-owned audit prompt is assembled by Sextant and requires an evidence-backed report without repository mutation.
 
@@ -55,6 +63,8 @@ After BRFX succeeds, the extension immediately persists the exact intent, finger
 Before the transition, Pi's `tool_call` hook blocks `write`, `edit`, and common mutating bash commands. Arbitrary shell programs cannot be proven read-only from a command string, so the boundary is conservative but necessarily heuristic for bash; this limitation is recorded in control-plane evidence and does not weaken the built-in write/edit block.
 
 Evidence is persisted as a non-model custom session entry, without storing the assembled prompt body: exact intent and fingerprint, repository inventory, direct/related Concept selection and reasons, targeted Concept command/results, architecture membership, bounded projection and truncation state, Work Item ID, canonical seed path, prompt/transition state, gate state, and failures. Compatible successful orientation is reused on retry/restoration; a different exact intent cannot reuse stale orientation.
+
+The control-plane boundary is provider-neutral: exact intent → work context → architecture context → governed task → agent adapter → verification → evidence/completion. BRFX, Sextant, and Pi are reference adapters assembled by `src/composition-root.js`; core workflow contracts do not contain Pi objects or process-command syntax. A future local-first escalation can reuse the same Work Item, exact seed, orientation, and evidence with a Codex or Claude Code adapter, but routing and escalation are not automatic.
 
 ## Harness-owned verification
 

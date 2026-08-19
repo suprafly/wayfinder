@@ -4,6 +4,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { analyzeDirectRules, buildOrientationProjection, buildArchitecturalOrientationProjection, composeGovernedPrompt, createWorkflowTiming, deriveRuleFamilyCandidates, discoverLatestWorkItem, discoverSextantConfig, discoverVerificationConfig, elapsedForTiming, finishWorkflowTiming, formatElapsed, formatVerificationResults, isMutatingBash, orientWithSextant, parseOrientationInventory, resolveAmendWorkItem, restoreControlPlaneState, runVerification, selectDirectArchitectures, selectDirectConcepts, selectDirectRules, selectRuleFamilies, transitionToGovernedTurn, updateWorkflowPhase } from "../src/control-plane.js";
+import { createGovernedTask } from "../src/core/governed-task.js";
+import { createWayfinderCore } from "../src/core/workflow.js";
+import { createWayfinderReferenceStack } from "../src/composition-root.js";
 
 const result = (stdout, code = 0, stderr = "") => ({ stdout, stderr, code });
 const brfxOutput = (id = "WRK-01TEST--bounded") => JSON.stringify({ applied_changes: [{ path: `docs/work/${id}/seed.md`, operation: "create_file" }] });
@@ -525,4 +528,41 @@ test("governed verification runs after the model turn, grounds the follow-up, an
 		assert.equal(state.lastCompletedWorkItem.verification.status, "completed");
 		assert.ok(state.lastCompletedWorkItem.timing.phases.verification.elapsed_ms >= 0);
 	} finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test("provider-neutral core prepares and executes a governed task without Pi, BRFX, or Sextant", async () => {
+	const evidence = [];
+	const calls = [];
+	const core = createWayfinderCore({
+		workContext: { establish: async () => ({ workItemId: "WRK-CORE", seedPath: "/repo/seed.md" }) },
+		architectureContext: {
+			orient: async () => ({ projection: "orientation" }),
+			assemble: async () => ({ prompt: "unaltered assembled prompt" }),
+		},
+		agentExecution: {
+			capabilities: () => ({ resume: true }),
+			start: async (task) => { calls.push(task); return { status: "completed", adapter: "fake" }; },
+		},
+		verification: { run: async ({ task, execution }) => ({ status: "completed", task, execution }) },
+		evidence: { record: (entry) => evidence.push(entry) },
+	});
+	const task = await core.prepareGovernedTask({ workflowKind: "implement", repositoryRoot: "/repo", intent: "exact task", mutationPolicy: "implement-open-after-transition", verificationPolicy: { required: true } });
+	assert.equal(task.intent, "exact task");
+	assert.equal(task.governingPrompt, "unaltered assembled prompt");
+	assert.equal(task.workItem.workItemId, "WRK-CORE");
+	assert.equal(Object.hasOwn(task, "pi"), false);
+	const execution = await core.execute(task);
+	assert.equal(execution.adapter, "fake");
+	assert.equal(calls[0].governingPrompt, "unaltered assembled prompt");
+	assert.equal((await core.verify(task, execution)).status, "completed");
+	assert.equal(evidence[0].type, "governed-task-prepared");
+});
+
+test("reference composition root exposes BRFX, Sextant, and Pi adapters without expanding the agent contract", () => {
+	const stack = createWayfinderReferenceStack({ runner: { run: async () => result("{}") }, pi: { sendUserMessage: async () => {} } });
+	assert.equal(stack.workContext.name, "brfx");
+	assert.equal(stack.architectureContext.name, "sextant");
+	assert.equal(stack.agentExecution.name, "pi");
+	assert.equal(stack.agentExecution.capabilities().resume, true);
+	assert.equal(typeof stack.core.prepareGovernedTask, "function");
 });

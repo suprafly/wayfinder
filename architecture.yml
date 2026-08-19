@@ -2,7 +2,7 @@ version: 1
 roots:
   - path: src
     extensions: [".js"]
-    areas: [control_plane]
+    areas: [control_plane, adapters, core]
     allow_loose_files: true
   - path: extensions
     extensions: [".js"]

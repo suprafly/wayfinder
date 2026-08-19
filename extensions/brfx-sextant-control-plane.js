@@ -2,15 +2,9 @@ import {
 	ControlPlaneError,
 	TIMED_WORKFLOW_KINDS,
 	MUTATION_POLICIES,
-	assemblePrompt,
-	establishWork,
 	isMutatingBash,
-	orientWithSextant,
 	fingerprint,
-	discoverLatestWorkItem,
-	resolveAmendWorkItem,
 	restoreControlPlaneState,
-	restoreWork,
 	transitionToGovernedTurn,
 	createWorkflowTiming,
 	updateWorkflowPhase,
@@ -20,6 +14,7 @@ import {
 	runVerification,
 	formatVerificationResults,
 } from "../src/control-plane.js";
+import { createWayfinderReferenceStack } from "../src/composition-root.js";
 
 export default function (pi) {
 	let activeWorkflow;
@@ -88,6 +83,7 @@ export default function (pi) {
 	};
 	const recordEvidence = (evidence) => pi.appendEntry("brfx-sextant-control-plane", evidence);
 	const runner = (ctx) => ({ run: (command, args, cwd) => pi.exec(command, args, { cwd, signal: ctx.signal }) });
+	const referenceStack = (ctx) => createWayfinderReferenceStack({ runner: runner(ctx), pi, callbacks: { onState: persistState, onEvidence: recordEvidence } });
 
 	pi.on("session_start", async (_event, ctx) => {
 		({ activeWorkflow, lastCompletedWorkItem } = restoreControlPlaneState(ctx.sessionManager.getEntries()));
@@ -137,18 +133,19 @@ export default function (pi) {
 	});
 
 	async function establish(kind, intent, ctx, runtime) {
-		const state = await establishWork(intent, ctx.cwd, runner(ctx), activeWorkflow, persistState, recordEvidence, kind, runtime?.timing);
+		const state = await referenceStack(ctx).workContext.establish({ intent, repositoryRoot: ctx.cwd, activeWorkflow, workflowKind: kind, timing: runtime?.timing });
 		persistTimedState(runtime, state);
 		mutationPolicy = state.mutationPolicy;
 		return state;
 	}
 
 	async function orientAssemble(kind, state, promptId, ctx, runtime) {
+		const stack = referenceStack(ctx);
 		state = updatePhase(runtime, state, "sextant_orientation", "start");
-		state = await orientWithSextant(ctx.cwd, runner(ctx), state, persistState, recordEvidence);
+		state = await stack.architectureContext.orient({ repositoryRoot: ctx.cwd, state });
 		state = updatePhase(runtime, state, "sextant_orientation", "end");
 		state = updatePhase(runtime, state, "prompt_assembly", "start");
-		const assembled = await assemblePrompt(promptId, ctx.cwd, runner(ctx), state, persistState, recordEvidence);
+		const assembled = await stack.architectureContext.assemble({ repositoryRoot: ctx.cwd, state, promptId });
 		state = updatePhase(runtime, assembled.state, "prompt_assembly", "end");
 		return { state, prompt: assembled.prompt };
 	}
@@ -156,7 +153,7 @@ export default function (pi) {
 	async function governed(kind, state, promptId, ctx, runtime) {
 		const assembled = await orientAssemble(kind, state, promptId, ctx, runtime);
 		state = updatePhase(runtime, assembled.state, "governed_model_turn", "start");
-		state = await transitionToGovernedTurn(assembled.prompt, assembled.state, { sendUserMessage: (prompt, options) => pi.sendUserMessage(prompt, options) }, persistState, recordEvidence);
+		state = await transitionToGovernedTurn(assembled.prompt, assembled.state, { sendUserMessage: (prompt, options) => pi.sendUserMessage(prompt, options) }, persistState, recordEvidence, referenceStack(ctx).agentExecution);
 		if (runtime) { runtime.state = state; runtime.timing = state.timing; runtime.governed = true; }
 		mutationPolicy = state.mutationPolicy;
 		return state;
@@ -170,10 +167,10 @@ export default function (pi) {
 				let resolution;
 				try {
 					try {
-						resolution = resolveAmendWorkItem(activeWorkflow, lastCompletedWorkItem);
+						resolution = await referenceStack(ctx).workContext.resolveAmend({ activeWorkflow, lastCompletedWorkItem });
 					} catch (error) {
 						if (!(error instanceof ControlPlaneError)) throw error;
-						resolution = await discoverLatestWorkItem(ctx.cwd);
+						resolution = await referenceStack(ctx).workContext.discoverLatest(ctx.cwd);
 						if (!resolution) throw error;
 						lastCompletedWorkItem = resolution.workItem;
 					}
@@ -203,7 +200,7 @@ export default function (pi) {
 			}
 			if (kind === "assemble") {
 				const promptId = intent.trim();
-				let state = await restoreWork(activeWorkflow, kind, promptId);
+				let state = await referenceStack(ctx).workContext.restore({ activeWorkflow, workflowKind: kind, promptId });
 				state = { ...state, mutationPolicy: MUTATION_POLICIES.ASSEMBLE };
 				persistState(state);
 				state = (await orientAssemble(kind, state, promptId, ctx)).state;

@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { access, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { createGovernedTask } from "./core/governed-task.js";
 
 export class ControlPlaneError extends Error {}
 
@@ -606,6 +607,7 @@ export async function establishWork(intent, cwd, runner, active, onState, onEvid
 		const item = recoverWorkItem(parseJson(result, "BRFX Work Item creation"), cwd);
 		const state = {
 			workflowKind,
+			repositoryRoot: cwd,
 			status: "unresolved",
 			intent,
 			intentFingerprint: fingerprint(intent),
@@ -750,13 +752,26 @@ export async function assemblePrompt(promptId, cwd, runner, state, onState, onEv
 	return { state: next, prompt: result.stdout };
 }
 
-export async function transitionToGovernedTurn(prompt, state, transitioner, onState, onEvidence) {
+export async function transitionToGovernedTurn(prompt, state, transitioner, onState, onEvidence, agentExecution) {
 	const governedPrompt = composeGovernedPrompt(state.orientationProjection, prompt);
 	const transitionAt = new Date().toISOString();
-	await transitioner.sendUserMessage(governedPrompt, { deliverAs: "followUp", expandPromptTemplates: false });
+	const governedTask = createGovernedTask({
+		workflowKind: state.workflowKind,
+		repositoryRoot: state.repositoryRoot ?? "(current repository)",
+		workItem: { workItemId: state.workItemId, workItemDir: state.workItemDir },
+		intent: state.intent ?? "(intent unavailable in legacy transition state)",
+		intentFingerprint: state.intentFingerprint,
+		canonicalSeed: state.seedPath,
+		governingPrompt: prompt,
+		architecturalOrientation: { projection: state.orientationProjection, directConceptIds: state.directConceptIds, directArchitectureIds: state.directArchitectureIds, directRuleIds: state.directRuleIds, matchedRuleFamilies: state.matchedRuleFamilies },
+		mutationPolicy: state.mutationPolicy,
+		verificationPolicy: state.verification,
+		evidenceRefs: [],
+	});
+	await (agentExecution ? agentExecution.start({ ...governedTask, governingMessage: governedPrompt }) : transitioner.sendUserMessage(governedPrompt, { deliverAs: "followUp", expandPromptTemplates: false }));
 	const next = { ...state, status: "verification_pending", workflowState: "verification_pending", implementationState: "complete", verificationState: "pending", verification: { status: "pending", overall_result: "NOT_RUN", phases: [] }, transitionState: "succeeded", transitionAt, governedMessageComposed: true, mutationPolicy: state.workflowKind === "implement" ? MUTATION_POLICIES.IMPLEMENT : state.mutationPolicy };
 	onState(next);
-	onEvidence({ commandKind: state.workflowKind, workItemId: state.workItemId, promptId: state.promptId, transition: { status: "succeeded", timestamp: transitionAt, orientationFirst: true, orientationBytes: Buffer.byteLength(state.orientationProjection), assembledPromptBytes: Buffer.byteLength(prompt) }, governedMessageComposed: true, mutationPolicy: next.mutationPolicy });
+	onEvidence({ commandKind: state.workflowKind, workItemId: state.workItemId, promptId: state.promptId, transition: { status: "succeeded", timestamp: transitionAt, orientationFirst: true, orientationBytes: Buffer.byteLength(state.orientationProjection), assembledPromptBytes: Buffer.byteLength(prompt), agentAdapter: agentExecution?.name ?? "pi" }, governedMessageComposed: true, governedTask, mutationPolicy: next.mutationPolicy });
 	return next;
 }
 
