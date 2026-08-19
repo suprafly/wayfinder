@@ -1,6 +1,7 @@
 import { createGovernedTask } from "./governed-task.js";
 import { assertPort, PORT_NAMES } from "./ports.js";
 import { verificationWorkflowState } from "./verification.js";
+import { eligibleAuditFindings, findingPersistenceKey, parseAuditResult } from "./audit-findings.js";
 
 export function createWayfinderCore({ workContext, architectureContext, agentExecution, verification, evidence }) {
 	assertPort(workContext, ["establish"], PORT_NAMES.WORK_CONTEXT);
@@ -52,8 +53,32 @@ export function createWayfinderCore({ workContext, architectureContext, agentExe
 				? { ...result, execution: executionState }
 				: { ...state, execution: executionState, verification: result };
 			const verificationResult = next.verification ?? {};
+			let auditPersistence = next.auditPersistence;
+			if (task.workflowKind === "audit" && executionState.status === "completed") {
+				const parsed = parseAuditResult(execution?.auditResult ?? execution?.result ?? execution?.output);
+				const eligible = eligibleAuditFindings(parsed, verificationResult);
+				const persisted = [];
+				const rejected = [...(parsed.rejected ?? [])];
+				const already = new Set(state.auditPersistence?.persistedKeys ?? []);
+				for (const finding of eligible.eligible) {
+					const key = findingPersistenceKey(finding);
+					if (already.has(key)) { rejected.push({ candidate: finding, accepted: false, reason: "already persisted" }); continue; }
+					try {
+						if (typeof workContext.recordFinding !== "function") throw new Error("WorkContextPort does not support finding creation");
+						const result = await workContext.recordFinding(task.workItem, finding);
+						already.add(key);
+						persisted.push({ finding, key, result });
+						context.onEvidence?.({ type: "audit-finding-recorded", workItemId: task.workItem?.workItemId, finding, result, verificationState: verificationResult.status });
+					} catch (error) {
+						rejected.push({ candidate: finding, accepted: false, reason: `BRFX finding persistence failed: ${error.message}` });
+						context.onEvidence?.({ type: "audit-finding-persistence-failed", workItemId: task.workItem?.workItemId, finding, error: error.message, verificationState: verificationResult.status });
+					}
+				}
+				auditPersistence = { ...eligible, persisted, persistedKeys: [...already], rejected, finalFindingCount: persisted.length, verificationState: verificationResult.status };
+				context.onEvidence?.({ type: "audit-finding-persistence", workItemId: task.workItem?.workItemId, parseStatus: parsed.status, rawCandidateCount: parsed.rawCandidateCount, acceptedCount: eligible.eligible.length, rejected, finalFindingCount: persisted.length, verificationState: verificationResult.status });
+			}
 			const workflowState = verificationWorkflowState(verificationResult);
-			const completed = { ...next, workflowState, verificationState: verificationResult.status ?? "not_configured" };
+			const completed = { ...next, ...(auditPersistence ? { auditPersistence } : {}), workflowState, verificationState: verificationResult.status ?? "not_configured" };
 			context.onState?.(completed);
 			context.onEvidence?.({
 				commandKind: task.workflowKind,

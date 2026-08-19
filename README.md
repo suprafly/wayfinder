@@ -36,7 +36,7 @@ The package manifest exposes `extensions/` through Pi's supported `pi` package m
 
 `/implement <intent>` is the composed implementation workflow: Work Item → orientation → `implement` assembly → governed agent task → implementation mutation policy → Wayfinder verification.
 
-`/audit <intent>` is the composed read-only workflow: Work Item → orientation → `audit` assembly → governed Pi turn → harness verification. Its mutation policy remains closed throughout, including verification. The repository-owned audit prompt is assembled by Sextant and requires an evidence-backed report without repository mutation.
+`/audit <intent>` is the composed product-read-only workflow: Work Item → orientation → `audit` assembly → governed Pi turn → authoritative harness verification → structured finding policy. Its mutation policy remains closed throughout, including verification. The agent proposes concise findings in `DURABLE_FINDINGS_JSON`; it must not write files, retry blocked writes, or know BRFX paths. Only the WorkContext adapter may create BRFX control-plane findings after successful verification. Zero findings is valid; failed or unverified audits do not promote findings.
 
 `/amend <intent>` resolves the Work Item associated with the active workflow or most recently completed workflow, then falls back to the greatest canonical BRFX Work Item ULID under the current repository's `docs/work/` when a new Pi session has no Wayfinder entries. It then enters the BRFX amendment boundary. The installed BRFX CLI currently exposes `work new`, `work finding`, and `work run`, but no supported amendment operation, so this command reports that capability gap without creating or modifying amendment files. It does not create a Work Item.
 
@@ -65,6 +65,8 @@ Before the transition, Pi's `tool_call` hook blocks `write`, `edit`, and common 
 Evidence is persisted as a non-model custom session entry, without storing the assembled prompt body: exact intent and fingerprint, repository inventory, direct/related Concept selection and reasons, targeted Concept command/results, architecture membership, bounded projection and truncation state, Work Item ID, canonical seed path, prompt/transition state, gate state, and failures. Compatible successful orientation is reused on retry/restoration; a different exact intent cannot reuse stale orientation.
 
 The control-plane boundary is provider-neutral: exact intent → work context → architecture context → governed task → agent adapter → verification → evidence/completion. BRFX, Sextant, and Pi are reference adapters assembled by `src/composition-root.js`; core workflow contracts do not contain Pi objects or process-command syntax. A future local-first escalation can reuse the same Work Item, exact seed, orientation, and evidence with a Codex or Claude Code adapter, but routing and escalation are not automatic.
+
+For audits, Wayfinder records parse status, candidate counts, accepted/rejected candidates, verification state, blocked-write events, BRFX command results, and persisted finding keys as control-plane evidence. A restored audit reuses those keys, so a finding successfully recorded before a Pi restart is not created again. Finding creation failures remain visible and are never reported as persisted.
 
 ## Harness-owned verification
 

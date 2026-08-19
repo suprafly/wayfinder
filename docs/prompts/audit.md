@@ -21,6 +21,8 @@ Wayfinder owns configured repository verification after the governed audit turn.
 
 Do not edit, write, delete, rename, format, generate, or otherwise mutate repository files. Do not run mutating commands. Do not perform opportunistic cleanup. Do not create, modify, or supersede an ADR without explicit human approval. Do not create a Work Item; the control plane owns that lifecycle.
 
+Repository mutation remains forbidden throughout this audit. If a durable conclusion is warranted, propose it for Wayfinder rather than writing a file or learning a BRFX path. End the report with the exact marker `DURABLE_FINDINGS_JSON` followed by one strict JSON array. Each item must be an object with `title`, `conclusion`, and a non-empty `evidence` array of repository-relative paths. Include only concise, evidence-backed conclusions explicitly suitable for durable findings; omit transient hypotheses, uncertain items, generic PASS statements, and repeated summaries. Return `[]` when there are no durable findings. Do not retry blocked writes.
+
 ## Final report
 
 Conclude with a concise report containing:

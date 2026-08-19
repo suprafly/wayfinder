@@ -758,7 +758,7 @@ export async function transitionToGovernedTurn(prompt, state, transitioner, onSt
 	const governedTask = createGovernedTask({
 		workflowKind: state.workflowKind,
 		repositoryRoot: state.repositoryRoot ?? "(current repository)",
-		workItem: { workItemId: state.workItemId, workItemDir: state.workItemDir },
+		workItem: { workItemId: state.workItemId, workItemDir: state.workItemDir, repositoryRoot: state.repositoryRoot },
 		intent: state.intent ?? "(intent unavailable in legacy transition state)",
 		intentFingerprint: state.intentFingerprint,
 		canonicalSeed: state.seedPath,

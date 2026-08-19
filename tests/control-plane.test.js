@@ -8,6 +8,7 @@ import { createGovernedTask } from "../src/core/governed-task.js";
 import { createWayfinderCore } from "../src/core/workflow.js";
 import { createWayfinderReferenceStack } from "../src/composition-root.js";
 import { createWayfinderVerificationPort } from "../src/core/verification.js";
+import { parseAuditResult, validateAuditResult, eligibleAuditFindings } from "../src/core/audit-findings.js";
 
 const result = (stdout, code = 0, stderr = "") => ({ stdout, stderr, code });
 const brfxOutput = (id = "WRK-01TEST--bounded") => JSON.stringify({ applied_changes: [{ path: `docs/work/${id}/seed.md`, operation: "create_file" }] });
@@ -112,6 +113,28 @@ test("/audit uses audit prompt and remains read-only after transition", async ()
 	assert.equal(h.executions.at(-1).args[2], "audit"); assert.equal(h.messages.length, 1);
 	assert.equal((await h.handlers.tool_call({ toolName: "write", input: {} })).block, true);
 	assert.equal((await h.handlers.tool_call({ toolName: "bash", input: { command: "touch new-file" } })).block, true);
+});
+
+test("audit blocked writes give structured finding guidance and evidence repeated attempts", async () => {
+	const h = makePi(); await loadExtension(h.pi, "audit-blocked-guidance");
+	await h.commands.audit.handler("inspect", h.ctx());
+	const first = await h.handlers.tool_call({ toolName: "write", input: { path: "AUDIT_FINDINGS.md" } });
+	const second = await h.handlers.tool_call({ toolName: "write", input: { path: "AUDIT_FINDINGS.md" } });
+	assert.equal(first.block, true); assert.match(first.reason, /DURABLE_FINDINGS_JSON/); assert.match(first.reason, /retry/);
+	assert.match(second.reason, /Repeated identical blocked attempt #2/);
+	assert.equal(h.entries.filter((entry) => entry.customType === "brfx-sextant-control-plane" && entry.data.type === "blocked-repository-mutation").length, 2);
+	assert.equal((await h.handlers.tool_call({ toolName: "edit", input: { path: "docs/work/x" } })).block, true);
+});
+
+test("structured audit findings parse, reject malformed or duplicate candidates, and require verification", () => {
+	const zero = parseAuditResult("DURABLE_FINDINGS_JSON\n[]");
+	assert.equal(zero.status, "parsed"); assert.deepEqual(zero.candidates, []);
+	const one = parseAuditResult('DURABLE_FINDINGS_JSON\n[{"title":"Projection ownership","conclusion":"Projection is owned in one module.","evidence":["src/projection.js"]}]');
+	assert.equal(one.candidates.length, 1);
+	const duplicate = validateAuditResult({ durableFindingCandidates: [one.candidates[0], one.candidates[0]] });
+	assert.equal(duplicate.candidates.length, 1); assert.match(duplicate.rejected[0].reason, /duplicate/);
+	assert.equal(parseAuditResult("DURABLE_FINDINGS_JSON\nnot json").status, "malformed");
+	assert.equal(eligibleAuditFindings(one, { status: "failed" }).eligible.length, 0);
 });
 
 test("repository semantic prompts delegate Concept discovery to the harness", async () => {
@@ -591,4 +614,21 @@ test("workflow core owns authoritative verification after agent execution", asyn
 	const skipped = await core.completeExecution(task, { status: "failed", adapter: "fake" }, { state: {} });
 	assert.equal(skipped.workflowState, "failed");
 	assert.equal(calls.length, 1);
+});
+
+test("verified audit records accepted findings through WorkContext and restoration skips duplicates", async () => {
+	const recorded = [];
+	const core = createWayfinderCore({
+		workContext: { establish: async () => ({ workItemId: "WRK-FIND", seedPath: "/repo/seed.md" }), recordFinding: async (_work, finding) => { recorded.push(finding); return { id: `F-${recorded.length}` }; } },
+		architectureContext: { orient: async () => ({ projection: "orientation" }), assemble: async () => ({ prompt: "prompt" }) },
+		agentExecution: { capabilities: () => ({}), start: async () => ({ status: "completed" }) },
+		verification: createWayfinderVerificationPort(async () => ({ status: "completed", overall_result: "PASS", phases: [] })),
+		evidence: { record: () => {} },
+	});
+	const task = await core.prepareGovernedTask({ workflowKind: "audit", repositoryRoot: "/repo", intent: "exact", mutationPolicy: "audit-read-only" });
+	const execution = { status: "completed", auditResult: { durableFindingCandidates: [{ title: "Ownership", conclusion: "One owner is evident.", evidence: ["src/owner.js"] }] } };
+	const first = await core.completeExecution(task, execution, { state: {} });
+	assert.equal(recorded.length, 1); assert.equal(first.state.auditPersistence.finalFindingCount, 1);
+	const second = await core.completeExecution(task, execution, { state: first.state });
+	assert.equal(recorded.length, 1); assert.match(second.state.auditPersistence.rejected.at(-1).reason, /already persisted/);
 });

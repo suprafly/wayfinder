@@ -22,6 +22,7 @@ export default function (pi) {
 	let lastCompletedWorkItem;
 	let mutationPolicy = MUTATION_POLICIES.WORK;
 	let timingRuntime;
+	const blockedAuditWrites = new Map();
 
 	const clearTimingTimer = () => {
 		if (timingRuntime?.timer) clearInterval(timingRuntime.timer);
@@ -65,7 +66,8 @@ export default function (pi) {
 			persistState(state);
 		}
 		const outcome = runtime.state?.verification?.status === "completed" ? "verified" : runtime.state?.verification?.status === "failed" ? "verification failed" : "unverified";
-		if (notify && runtime.ctx?.ui?.notify) runtime.ctx.ui.notify(`Wayfinder · ${runtime.kind} · ${formatElapsed(timing.elapsed_ms)} · ${status === "failed" ? "failed" : outcome}`, status === "failed" || outcome === "verification failed" ? "error" : "info");
+		const findingSuffix = runtime.kind === "audit" && runtime.state?.auditPersistence ? ` · ${runtime.state.auditPersistence.finalFindingCount ?? 0} findings${runtime.state.auditPersistence.finalFindingCount === 1 ? " recorded" : ""}` : "";
+		if (notify && runtime.ctx?.ui?.notify) runtime.ctx.ui.notify(`Wayfinder · ${runtime.kind} · ${formatElapsed(timing.elapsed_ms)} · ${status === "failed" ? "failed" : outcome}${findingSuffix}`, status === "failed" || outcome === "verification failed" ? "error" : "info");
 		if (timingRuntime === runtime) timingRuntime = undefined;
 	};
 
@@ -109,13 +111,13 @@ export default function (pi) {
 	pi.on("agent_start", async () => {
 		if (timingRuntime?.governed) renderTimingStatus();
 	});
-	pi.on("agent_settled", async () => {
+	pi.on("agent_settled", async (event) => {
 		if (!timingRuntime?.governed) return;
 		if (!timingRuntime.verificationReportSent) {
 			timingRuntime.state = updatePhase(timingRuntime, timingRuntime.state, "verification", "start");
 			const completion = await referenceStack(timingRuntime.ctx).core.completeExecution(
 				timingRuntime.state.governedTask,
-				{ status: "completed", adapter: "pi", completed_at: new Date().toISOString() },
+				{ status: "completed", adapter: "pi", completed_at: new Date().toISOString(), auditResult: event?.auditResult ?? event?.result ?? event?.output ?? event?.message },
 				{ state: timingRuntime.state, onState: persistState, onEvidence: recordEvidence },
 			);
 			timingRuntime.state = completion.state;
@@ -146,8 +148,16 @@ export default function (pi) {
 
 	pi.on("tool_call", async (event) => {
 		if (mutationPolicy === MUTATION_POLICIES.IMPLEMENT) return;
-		if (event.toolName === "write" || event.toolName === "edit") return { block: true, reason: `Mutation policy ${mutationPolicy} blocks repository writes.` };
-		if (event.toolName === "bash" && isMutatingBash(event.input.command)) return { block: true, reason: `Mutation policy ${mutationPolicy} blocks mutating shell commands.` };
+		const isRepositoryMutation = event.toolName === "write" || event.toolName === "edit" || (event.toolName === "bash" && isMutatingBash(event.input?.command ?? ""));
+		if (!isRepositoryMutation) return;
+		const signature = `${event.toolName}:${JSON.stringify(event.input ?? {})}`;
+		const repeated = (blockedAuditWrites.get(signature) ?? 0) + 1;
+		blockedAuditWrites.set(signature, repeated);
+		const reason = mutationPolicy === MUTATION_POLICIES.AUDIT
+			? `Mutation policy audit-read-only blocks repository mutation. Return durable findings in the ${"DURABLE_FINDINGS_JSON"} structured audit result; do not write findings manually or retry this blocked operation. Repeated identical blocked attempt #${repeated}.`
+			: `Mutation policy ${mutationPolicy} blocks repository writes.`;
+		recordEvidence({ type: "blocked-repository-mutation", tool: event.toolName, repeated, mutationPolicy, guidance: mutationPolicy === MUTATION_POLICIES.AUDIT ? "return structured durable findings" : undefined });
+		return { block: true, reason };
 	});
 
 	async function establish(kind, intent, ctx, runtime) {
@@ -169,6 +179,7 @@ export default function (pi) {
 	}
 
 	async function governed(kind, state, promptId, ctx, runtime) {
+		blockedAuditWrites.clear();
 		const assembled = await orientAssemble(kind, state, promptId, ctx, runtime);
 		state = updatePhase(runtime, assembled.state, "governed_model_turn", "start");
 		state = await transitionToGovernedTurn(assembled.prompt, assembled.state, { sendUserMessage: (prompt, options) => pi.sendUserMessage(prompt, options) }, persistState, recordEvidence, referenceStack(ctx).agentExecution);
