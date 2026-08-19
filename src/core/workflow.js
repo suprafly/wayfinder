@@ -48,7 +48,7 @@ export function createWayfinderCore({ workContext, architectureContext, agentExe
 				context.onEvidence?.({ type: "verification-skipped", workflowKind: task.workflowKind, workItemId: task.workItem?.workItemId, reason: "agent execution did not complete" });
 				return { state: incomplete, verification: incomplete.verification, execution: executionState, workflowState: "failed" };
 			}
-			const result = await verification.run({ task, execution, state, onState: context.onState, onEvidence: context.onEvidence });
+			const result = await verification.run({ task, execution, state: { ...state, workflowKind: state.workflowKind ?? task.workflowKind }, onState: context.onState, onEvidence: context.onEvidence });
 			const next = result?.verification
 				? { ...result, execution: executionState }
 				: { ...state, execution: executionState, verification: result };

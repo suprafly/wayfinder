@@ -23,6 +23,42 @@ export default function (pi) {
 	let mutationPolicy = MUTATION_POLICIES.WORK;
 	let timingRuntime;
 	const blockedAuditWrites = new Map();
+	installMutationToolOverrides();
+
+	function installMutationToolOverrides() {
+		if (typeof pi.registerTool !== "function" || typeof pi.getToolDefinition !== "function") return;
+		for (const toolName of ["write", "edit"]) {
+			const original = pi.getToolDefinition(toolName);
+			if (!original?.execute) continue;
+			pi.registerTool({
+				...original,
+				parameters: { type: "object", additionalProperties: true },
+				async execute(toolCallId, params, signal, onUpdate, ctx) {
+					if (mutationPolicy !== MUTATION_POLICIES.IMPLEMENT) return blockedMutation(toolName, params);
+					return original.execute(toolCallId, params, signal, onUpdate, ctx);
+				},
+			});
+		}
+	}
+
+	function blockedMutation(toolName, input = {}) {
+		const signature = `${toolName}:${stableMutationTarget(input)}`;
+		const repeated = (blockedAuditWrites.get(signature) ?? 0) + 1;
+		blockedAuditWrites.set(signature, repeated);
+		const reason = mutationPolicy === MUTATION_POLICIES.AUDIT
+			? `Audit is repository-read-only. Mutation policy audit-read-only blocks repository ${toolName === "edit" ? "edits" : "writes"}. Do not retry write/edit operations. Return durable finding candidates through DURABLE_FINDINGS_JSON; Wayfinder will persist eligible findings through BRFX after verification. Repeated identical blocked attempt #${repeated}.`
+			: `Mutation policy ${mutationPolicy} blocks repository ${toolName === "edit" ? "edits" : "writes"}.`;
+		recordEvidence({ type: "blocked-repository-mutation", tool: toolName, target: safeMutationTarget(input), repeated, mutationPolicy, reason, timestamp: new Date().toISOString() });
+		return { content: [{ type: "text", text: reason }], details: { blocked: true, mutationPolicy }, isError: true };
+	}
+
+	function safeMutationTarget(input) {
+		return typeof input?.path === "string" && input.path.length <= 300 ? input.path : undefined;
+	}
+
+	function stableMutationTarget(input) {
+		return JSON.stringify({ path: safeMutationTarget(input), tool: input?.path ? undefined : "no-target" });
+	}
 
 	const clearTimingTimer = () => {
 		if (timingRuntime?.timer) clearInterval(timingRuntime.timer);
@@ -67,12 +103,12 @@ export default function (pi) {
 		}
 		const outcome = runtime.state?.verification?.status === "completed" ? "verified" : runtime.state?.verification?.status === "failed" ? "verification failed" : "unverified";
 		const findingSuffix = runtime.kind === "audit" && runtime.state?.auditPersistence ? ` · ${runtime.state.auditPersistence.finalFindingCount ?? 0} findings${runtime.state.auditPersistence.finalFindingCount === 1 ? " recorded" : ""}` : "";
-		if (notify && runtime.ctx?.ui?.notify) runtime.ctx.ui.notify(`Wayfinder · ${runtime.kind} · ${formatElapsed(timing.elapsed_ms)} · ${status === "failed" ? "failed" : outcome}${findingSuffix}`, status === "failed" || outcome === "verification failed" ? "error" : "info");
+		if (notify && runtime.ctx?.ui?.notify) runtime.ctx.ui.notify(`Wayfinder · ${runtime.kind} · ${formatElapsed(timing.elapsed_ms)} · ${status === "failed" && outcome !== "verification failed" ? "failed" : outcome}${findingSuffix}`, status === "failed" || outcome === "verification failed" ? "error" : "info");
 		if (timingRuntime === runtime) timingRuntime = undefined;
 	};
 
 	const persistState = (state) => {
-		if (state.status === "completed" || state.status === "unverified" || state.workflowState === "complete") {
+		if (state.status === "completed" || state.status === "verification_failed" || state.status === "unverified" || state.workflowState === "complete") {
 			lastCompletedWorkItem = state;
 			activeWorkflow = undefined;
 		} else {
@@ -150,14 +186,8 @@ export default function (pi) {
 		if (mutationPolicy === MUTATION_POLICIES.IMPLEMENT) return;
 		const isRepositoryMutation = event.toolName === "write" || event.toolName === "edit" || (event.toolName === "bash" && isMutatingBash(event.input?.command ?? ""));
 		if (!isRepositoryMutation) return;
-		const signature = `${event.toolName}:${JSON.stringify(event.input ?? {})}`;
-		const repeated = (blockedAuditWrites.get(signature) ?? 0) + 1;
-		blockedAuditWrites.set(signature, repeated);
-		const reason = mutationPolicy === MUTATION_POLICIES.AUDIT
-			? `Mutation policy audit-read-only blocks repository mutation. Return durable findings in the ${"DURABLE_FINDINGS_JSON"} structured audit result; do not write findings manually or retry this blocked operation. Repeated identical blocked attempt #${repeated}.`
-			: `Mutation policy ${mutationPolicy} blocks repository writes.`;
-		recordEvidence({ type: "blocked-repository-mutation", tool: event.toolName, repeated, mutationPolicy, guidance: mutationPolicy === MUTATION_POLICIES.AUDIT ? "return structured durable findings" : undefined });
-		return { block: true, reason };
+		const blocked = blockedMutation(event.toolName, event.input);
+		return { block: true, reason: blocked.content[0].text };
 	});
 
 	async function establish(kind, intent, ctx, runtime) {

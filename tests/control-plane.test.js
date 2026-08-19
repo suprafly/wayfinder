@@ -14,7 +14,7 @@ const result = (stdout, code = 0, stderr = "") => ({ stdout, stderr, code });
 const brfxOutput = (id = "WRK-01TEST--bounded") => JSON.stringify({ applied_changes: [{ path: `docs/work/${id}/seed.md`, operation: "create_file" }] });
 
 function makePi(options = {}) {
-	const handlers = {}, commands = {}, entries = [], executions = [], notices = [], statuses = [], seedContents = [];
+	const handlers = {}, commands = {}, entries = [], executions = [], notices = [], statuses = [], seedContents = [], toolOverrides = {};
 	const pi = {
 		on: (name, handler) => { handlers[name] = handler; },
 		registerCommand: (name, command) => { commands[name] = command; },
@@ -30,7 +30,11 @@ function makePi(options = {}) {
 			return result(`assembled ${args[2]}`);
 		},
 	};
-	return { pi, handlers, commands, entries, executions, notices, statuses, seedContents, messages: pi.messages, ctx: (cwd = "/repo") => ({ cwd, signal: undefined, ui: { notify: (message) => notices.push(message), ...(options.status ? { setStatus: (_key, value) => statuses.push(value) } : {}) } }) };
+	if (options.toolOverride) {
+		pi.registerTool = (tool) => { toolOverrides[tool.name] = tool; };
+		pi.getToolDefinition = (name) => ({ name, parameters: { type: "object" }, execute: async () => { pi.originalToolExecutions = (pi.originalToolExecutions ?? 0) + 1; return { content: [{ type: "text", text: "executed" }] }; } });
+	}
+	return { pi, handlers, commands, entries, executions, notices, statuses, seedContents, toolOverrides, messages: pi.messages, ctx: (cwd = "/repo") => ({ cwd, signal: undefined, ui: { notify: (message) => notices.push(message), ...(options.status ? { setStatus: (_key, value) => statuses.push(value) } : {}) } }) };
 }
 
 async function loadExtension(pi, suffix) {
@@ -124,6 +128,20 @@ test("audit blocked writes give structured finding guidance and evidence repeate
 	assert.match(second.reason, /Repeated identical blocked attempt #2/);
 	assert.equal(h.entries.filter((entry) => entry.customType === "brfx-sextant-control-plane" && entry.data.type === "blocked-repository-mutation").length, 2);
 	assert.equal((await h.handlers.tool_call({ toolName: "edit", input: { path: "docs/work/x" } })).block, true);
+});
+
+test("Pi tool overrides block malformed and valid audit edits before built-in execution", async () => {
+	const h = makePi({ toolOverride: true }); await loadExtension(h.pi, "audit-tool-override");
+	await h.commands.audit.handler("inspect", h.ctx());
+	const malformed = await h.toolOverrides.edit.execute("1", { path: "/repo/file.js", edits: "not-an-array" });
+	const valid = await h.toolOverrides.edit.execute("2", { path: "/repo/file.js", edits: [{ oldText: "a", newText: "b" }] });
+	const write = await h.toolOverrides.write.execute("3", { path: "/repo/file.js" });
+	assert.equal(malformed.details.blocked, true); assert.equal(valid.details.blocked, true); assert.equal(write.details.blocked, true); assert.equal(h.pi.originalToolExecutions ?? 0, 0);
+	assert.match(malformed.content[0].text, /repository-read-only/); assert.match(valid.content[0].text, /do not retry/i);
+	const implementation = makePi({ toolOverride: true }); await loadExtension(implementation.pi, "implement-tool-override");
+	await implementation.commands.implement.handler("change", implementation.ctx());
+	await implementation.toolOverrides.edit.execute("4", { path: "/repo/file.js", edits: [{ oldText: "a", newText: "b" }] });
+	assert.equal(implementation.pi.originalToolExecutions, 1);
 });
 
 test("structured audit findings parse, reject malformed or duplicate candidates, and require verification", () => {
@@ -624,6 +642,18 @@ test("reference composition root exposes BRFX, Sextant, and Pi adapters without 
 	assert.equal(stack.agentExecution.name, "pi");
 	assert.equal(stack.agentExecution.capabilities().resume, true);
 	assert.equal(typeof stack.core.prepareGovernedTask, "function");
+});
+
+test("reference composition root wires the real repository VerificationPort by default", async () => {
+	const root = await mkdtemp(join(tmpdir(), "wayfinder-composition-verification-"));
+	try {
+		await writeFile(join(root, "wayfinder.json"), JSON.stringify({ verification: { phases: [{ id: "check", workflows: ["audit"], command: "verify", args: [], required: true }] } }), "utf8");
+		const calls = [];
+		const stack = createWayfinderReferenceStack({ runner: { run: async (command, args, cwd) => { calls.push({ command, args, cwd }); return result("pass"); } }, pi: { sendUserMessage: async () => {} } });
+		const task = createGovernedTask({ workflowKind: "audit", repositoryRoot: root, workItem: { workItemId: "WRK-COMPOSE" }, intent: "audit", governingPrompt: "prompt", mutationPolicy: "audit-read-only" });
+		const completion = await stack.core.completeExecution(task, { status: "completed", adapter: "fake" }, { state: {} });
+		assert.equal(completion.verification.status, "completed"); assert.equal(calls[0].command, "verify"); assert.equal(calls[0].cwd, root);
+	} finally { await rm(root, { recursive: true, force: true }); }
 });
 
 test("workflow core owns authoritative verification after agent execution", async () => {
