@@ -16,6 +16,7 @@ import {
 } from "../src/control-plane.js";
 import { createWayfinderReferenceStack } from "../src/composition-root.js";
 import { createWayfinderVerificationPort } from "../src/core/verification.js";
+import { extractAuditExecutionResult } from "../src/adapters/pi.js";
 
 export default function (pi) {
 	let activeWorkflow;
@@ -23,6 +24,9 @@ export default function (pi) {
 	let mutationPolicy = MUTATION_POLICIES.WORK;
 	let timingRuntime;
 	const blockedAuditWrites = new Map();
+	let blockedAuditMutationCount = 0;
+	let blockedAuditMutationKinds = new Set();
+	const MAX_BLOCKED_AUDIT_MUTATIONS = 3;
 	installMutationToolOverrides();
 
 	function installMutationToolOverrides() {
@@ -41,15 +45,32 @@ export default function (pi) {
 		}
 	}
 
-	function blockedMutation(toolName, input = {}) {
+	function blockedMutation(toolName, input = {}, ctx) {
 		const signature = `${toolName}:${stableMutationTarget(input)}`;
 		const repeated = (blockedAuditWrites.get(signature) ?? 0) + 1;
 		blockedAuditWrites.set(signature, repeated);
-		const reason = mutationPolicy === MUTATION_POLICIES.AUDIT
-			? `Audit is repository-read-only. Mutation policy audit-read-only blocks repository ${toolName === "edit" ? "edits" : "writes"}. Do not retry write/edit operations. Return durable finding candidates through DURABLE_FINDINGS_JSON; Wayfinder will persist eligible findings through BRFX after verification. Repeated identical blocked attempt #${repeated}.`
+		const isAudit = mutationPolicy === MUTATION_POLICIES.AUDIT;
+		if (isAudit) {
+			blockedAuditMutationCount += 1;
+			blockedAuditMutationKinds.add(toolName);
+		}
+		const reason = isAudit
+			? blockedAuditMutationCount === 1
+				? "Audit is repository-read-only. Do not retry writes or edits. Complete the audit by returning WAYFINDER_AUDIT_RESULT in your final response. Wayfinder will persist eligible findings after verification."
+				: blockedAuditMutationCount === 2
+					? "Repository persistence remains unavailable. Do not try another filename or file format. Complete the audit now using WAYFINDER_AUDIT_RESULT."
+					: "Audit mutation budget exhausted. Stop attempting repository mutations and return WAYFINDER_AUDIT_RESULT now."
 			: `Mutation policy ${mutationPolicy} blocks repository ${toolName === "edit" ? "edits" : "writes"}.`;
-		recordEvidence({ type: "blocked-repository-mutation", tool: toolName, target: safeMutationTarget(input), repeated, mutationPolicy, reason, timestamp: new Date().toISOString() });
-		return { content: [{ type: "text", text: reason }], details: { blocked: true, mutationPolicy }, isError: true };
+		const exhausted = isAudit && blockedAuditMutationCount >= MAX_BLOCKED_AUDIT_MUTATIONS;
+		if (exhausted) {
+			timingRuntime.executionStatus = "policy_exhausted";
+			timingRuntime.circuitBreaker = { status: "exhausted", count: blockedAuditMutationCount, kinds: [...blockedAuditMutationKinds] };
+			ctx?.abort?.();
+		}
+		const nextState = timingRuntime?.state && isAudit ? { ...timingRuntime.state, blockedMutationCount: blockedAuditMutationCount, blockedMutationKinds: [...blockedAuditMutationKinds], ...(exhausted ? { circuitBreaker: timingRuntime.circuitBreaker } : {}) } : undefined;
+		if (nextState) { timingRuntime.state = nextState; persistState(nextState); }
+		recordEvidence({ type: "blocked-repository-mutation", tool: toolName, target: safeMutationTarget(input), repeated, count: isAudit ? blockedAuditMutationCount : undefined, kinds: isAudit ? [...blockedAuditMutationKinds] : undefined, mutationPolicy, reason, circuitBreaker: exhausted ? timingRuntime.circuitBreaker : undefined, timestamp: new Date().toISOString() });
+		return { content: [{ type: "text", text: reason }], details: { blocked: true, mutationPolicy, count: isAudit ? blockedAuditMutationCount : undefined }, isError: true, ...(exhausted ? { terminate: true } : {}) };
 	}
 
 	function safeMutationTarget(input) {
@@ -101,14 +122,14 @@ export default function (pi) {
 			runtime.state = state;
 			persistState(state);
 		}
-		const outcome = runtime.state?.verification?.status === "completed" ? "verified" : runtime.state?.verification?.status === "failed" ? "verification failed" : "unverified";
+		const outcome = runtime.state?.status === "policy_exhausted" ? "policy exhausted" : runtime.state?.verification?.status === "completed" ? "verified" : runtime.state?.verification?.status === "failed" ? "verification failed" : "unverified";
 		const findingSuffix = runtime.kind === "audit" && runtime.state?.auditPersistence ? ` · ${runtime.state.auditPersistence.finalFindingCount ?? 0} findings${runtime.state.auditPersistence.finalFindingCount === 1 ? " recorded" : ""}` : "";
 		if (notify && runtime.ctx?.ui?.notify) runtime.ctx.ui.notify(`Wayfinder · ${runtime.kind} · ${formatElapsed(timing.elapsed_ms)} · ${status === "failed" && outcome !== "verification failed" ? "failed" : outcome}${findingSuffix}`, status === "failed" || outcome === "verification failed" ? "error" : "info");
 		if (timingRuntime === runtime) timingRuntime = undefined;
 	};
 
 	const persistState = (state) => {
-		if (state.status === "completed" || state.status === "verification_failed" || state.status === "unverified" || state.workflowState === "complete") {
+		if (state.status === "completed" || state.status === "verification_failed" || state.status === "policy_exhausted" || state.status === "unverified" || state.workflowState === "complete") {
 			lastCompletedWorkItem = state;
 			activeWorkflow = undefined;
 		} else {
@@ -131,6 +152,8 @@ export default function (pi) {
 
 	pi.on("session_start", async (_event, ctx) => {
 		({ activeWorkflow, lastCompletedWorkItem } = restoreControlPlaneState(ctx.sessionManager.getEntries()));
+		blockedAuditMutationCount = activeWorkflow?.blockedMutationCount ?? 0;
+		blockedAuditMutationKinds = new Set(activeWorkflow?.blockedMutationKinds ?? []);
 		if (activeWorkflow?.timing?.status === "active" && TIMED_WORKFLOW_KINDS.has(activeWorkflow.workflowKind)) {
 			timingRuntime = startTiming(activeWorkflow.workflowKind, ctx, activeWorkflow.timing);
 			timingRuntime.state = activeWorkflow;
@@ -143,6 +166,11 @@ export default function (pi) {
 		});
 		mutationPolicy = MUTATION_POLICIES.WORK;
 	});
+	pi.on("agent_end", async (event) => {
+		if (!timingRuntime?.governed || timingRuntime.verificationReportSent) return;
+		if (timingRuntime.kind === "audit") timingRuntime.executionResult = extractAuditExecutionResult(event?.messages ?? []);
+		else timingRuntime.executionResult = { execution_status: "completed", assistant_text: extractAuditExecutionResult(event?.messages ?? []).assistant_text, parse_status: "not_applicable" };
+	});
 
 	pi.on("agent_start", async () => {
 		if (timingRuntime?.governed) renderTimingStatus();
@@ -153,7 +181,7 @@ export default function (pi) {
 			timingRuntime.state = updatePhase(timingRuntime, timingRuntime.state, "verification", "start");
 			const completion = await referenceStack(timingRuntime.ctx).core.completeExecution(
 				timingRuntime.state.governedTask,
-				{ status: "completed", adapter: "pi", completed_at: new Date().toISOString(), auditResult: event?.auditResult ?? event?.result ?? event?.output ?? event?.message },
+				{ ...(timingRuntime.executionResult ?? { execution_status: "completed" }), execution_status: timingRuntime.executionStatus ?? timingRuntime.executionResult?.execution_status ?? "completed", adapter: "pi", completed_at: new Date().toISOString(), auditResult: event?.auditResult ?? event?.result ?? event?.output ?? event?.message },
 				{ state: timingRuntime.state, onState: persistState, onEvidence: recordEvidence },
 			);
 			timingRuntime.state = completion.state;
@@ -167,11 +195,13 @@ export default function (pi) {
 		}
 		const verificationStatus = timingRuntime.state?.verification?.status ?? "not_configured";
 		const failed = verificationStatus === "failed";
-		const verified = verificationStatus === "completed" || verificationStatus === "passed";
+		const auditIncomplete = timingRuntime.kind === "audit" && timingRuntime.state?.auditPersistence?.parseStatus !== "parsed";
+		const verified = !auditIncomplete && (verificationStatus === "completed" || verificationStatus === "passed");
+		const incompleteExecution = timingRuntime.state?.execution?.status !== "completed";
 		const finalState = {
 			...timingRuntime.state,
-			status: verified ? "completed" : failed ? "verification_failed" : "unverified",
-			workflowState: verified ? "complete" : failed ? "verification_failed" : "unverified",
+			status: incompleteExecution ? (timingRuntime.state.circuitBreaker ? "policy_exhausted" : "failed") : verified ? "completed" : failed ? "verification_failed" : "unverified",
+			workflowState: incompleteExecution ? "failed" : verified ? "complete" : failed ? "verification_failed" : "unverified",
 			verificationState: verificationStatus,
 		};
 		persistState(finalState);
@@ -182,12 +212,12 @@ export default function (pi) {
 		clearTimingTimer();
 	});
 
-	pi.on("tool_call", async (event) => {
+	pi.on("tool_call", async (event, ctx) => {
 		if (mutationPolicy === MUTATION_POLICIES.IMPLEMENT) return;
 		const isRepositoryMutation = event.toolName === "write" || event.toolName === "edit" || (event.toolName === "bash" && isMutatingBash(event.input?.command ?? ""));
 		if (!isRepositoryMutation) return;
-		const blocked = blockedMutation(event.toolName, event.input);
-		return { block: true, reason: blocked.content[0].text };
+		const blocked = blockedMutation(event.toolName, event.input, ctx);
+		return { block: true, reason: blocked.content[0].text, ...(blocked.terminate ? { terminate: true } : {}) };
 	});
 
 	async function establish(kind, intent, ctx, runtime) {
@@ -210,6 +240,13 @@ export default function (pi) {
 
 	async function governed(kind, state, promptId, ctx, runtime) {
 		blockedAuditWrites.clear();
+		if (kind === "audit") {
+			blockedAuditMutationCount = state.blockedMutationCount ?? 0;
+			blockedAuditMutationKinds = new Set(state.blockedMutationKinds ?? []);
+		} else {
+			blockedAuditMutationCount = 0;
+			blockedAuditMutationKinds = new Set();
+		}
 		const assembled = await orientAssemble(kind, state, promptId, ctx, runtime);
 		state = updatePhase(runtime, assembled.state, "governed_model_turn", "start");
 		state = await transitionToGovernedTurn(assembled.prompt, assembled.state, { sendUserMessage: (prompt, options) => pi.sendUserMessage(prompt, options) }, persistState, recordEvidence, referenceStack(ctx).agentExecution);

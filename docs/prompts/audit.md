@@ -21,7 +21,13 @@ Wayfinder owns configured repository verification after the governed audit turn.
 
 Do not edit, write, delete, rename, format, generate, or otherwise mutate repository files. Do not run mutating commands. Do not perform opportunistic cleanup. Do not create, modify, or supersede an ADR without explicit human approval. Do not create a Work Item; the control plane owns that lifecycle.
 
-Repository mutation remains forbidden throughout this audit. If a durable conclusion is warranted, propose it for Wayfinder rather than writing a file or learning a BRFX path. End the report with the exact marker `DURABLE_FINDINGS_JSON` followed by one strict JSON array. Each item must be an object with `title`, `conclusion`, and a non-empty `evidence` array of repository-relative paths. Include only concise, evidence-backed conclusions explicitly suitable for durable findings; omit transient hypotheses, uncertain items, generic PASS statements, and repeated summaries. Return `[]` when there are no durable findings. Do not retry blocked writes.
+Repository mutation remains forbidden throughout this audit. Returning the structured result below completes the audit. Do not write this result to disk, create audit report files, write findings manually, learn BRFX paths, or search `docs/work/` for a persistence route. After any blocked write/edit, do not try another filename or format; return the completion result instead. End with exactly one machine-readable envelope as the final section, using this form:
+
+`<WAYFINDER_AUDIT_RESULT>`
+`{"schema_version":1,"verdict":"PASS","summary":"...","durable_findings":[],"limitations":[]}`
+`</WAYFINDER_AUDIT_RESULT>`
+
+The allowed verdicts are `PASS`, `PASS_WITH_MINOR_CORRECTIONS`, and `ARCHITECTURAL_REDIRECTION_REQUIRED`. Use bounded concise strings, repository-relative evidence paths, and only genuinely durable findings with `durable: true`. Use an empty `durable_findings` array when there is nothing worth preserving. Do not include commands, destination paths, persistence instructions, transcripts, or reasoning in the envelope. Wayfinder independently verifies the repository and persists eligible findings through BRFX after your response.
 
 ## Final report
 

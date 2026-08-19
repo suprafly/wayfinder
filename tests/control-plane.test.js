@@ -8,7 +8,8 @@ import { createGovernedTask } from "../src/core/governed-task.js";
 import { createWayfinderCore } from "../src/core/workflow.js";
 import { createWayfinderReferenceStack } from "../src/composition-root.js";
 import { createWayfinderVerificationPort } from "../src/core/verification.js";
-import { parseAuditResult, validateAuditResult, eligibleAuditFindings } from "../src/core/audit-findings.js";
+import { parseAuditCompletion, parseAuditResult, validateAuditResult, eligibleAuditFindings } from "../src/core/audit-findings.js";
+import { extractAuditExecutionResult } from "../src/adapters/pi.js";
 
 const result = (stdout, code = 0, stderr = "") => ({ stdout, stderr, code });
 const brfxOutput = (id = "WRK-01TEST--bounded") => JSON.stringify({ applied_changes: [{ path: `docs/work/${id}/seed.md`, operation: "create_file" }] });
@@ -124,8 +125,8 @@ test("audit blocked writes give structured finding guidance and evidence repeate
 	await h.commands.audit.handler("inspect", h.ctx());
 	const first = await h.handlers.tool_call({ toolName: "write", input: { path: "AUDIT_FINDINGS.md" } });
 	const second = await h.handlers.tool_call({ toolName: "write", input: { path: "AUDIT_FINDINGS.md" } });
-	assert.equal(first.block, true); assert.match(first.reason, /DURABLE_FINDINGS_JSON/); assert.match(first.reason, /retry/);
-	assert.match(second.reason, /Repeated identical blocked attempt #2/);
+	assert.equal(first.block, true); assert.match(first.reason, /WAYFINDER_AUDIT_RESULT/); assert.match(first.reason, /Do not retry/);
+	assert.match(second.reason, /another filename/);
 	assert.equal(h.entries.filter((entry) => entry.customType === "brfx-sextant-control-plane" && entry.data.type === "blocked-repository-mutation").length, 2);
 	assert.equal((await h.handlers.tool_call({ toolName: "edit", input: { path: "docs/work/x" } })).block, true);
 });
@@ -137,7 +138,7 @@ test("Pi tool overrides block malformed and valid audit edits before built-in ex
 	const valid = await h.toolOverrides.edit.execute("2", { path: "/repo/file.js", edits: [{ oldText: "a", newText: "b" }] });
 	const write = await h.toolOverrides.write.execute("3", { path: "/repo/file.js" });
 	assert.equal(malformed.details.blocked, true); assert.equal(valid.details.blocked, true); assert.equal(write.details.blocked, true); assert.equal(h.pi.originalToolExecutions ?? 0, 0);
-	assert.match(malformed.content[0].text, /repository-read-only/); assert.match(valid.content[0].text, /do not retry/i);
+	assert.match(malformed.content[0].text, /repository-read-only/); assert.match(valid.content[0].text, /another filename/i);
 	const implementation = makePi({ toolOverride: true }); await loadExtension(implementation.pi, "implement-tool-override");
 	await implementation.commands.implement.handler("change", implementation.ctx());
 	await implementation.toolOverrides.edit.execute("4", { path: "/repo/file.js", edits: [{ oldText: "a", newText: "b" }] });
@@ -153,6 +154,43 @@ test("structured audit findings parse, reject malformed or duplicate candidates,
 	assert.equal(duplicate.candidates.length, 1); assert.match(duplicate.rejected[0].reason, /duplicate/);
 	assert.equal(parseAuditResult("DURABLE_FINDINGS_JSON\nnot json").status, "malformed");
 	assert.equal(eligibleAuditFindings(one, { status: "failed" }).eligible.length, 0);
+});
+
+test("structured audit completion envelope validates the provider-neutral result", () => {
+	const envelope = (body) => `<WAYFINDER_AUDIT_RESULT>${JSON.stringify(body)}</WAYFINDER_AUDIT_RESULT>`;
+	const zero = parseAuditCompletion(envelope({ schema_version: 1, verdict: "PASS", summary: "Projection review complete.", durable_findings: [], limitations: [] }));
+	assert.equal(zero.status, "parsed"); assert.deepEqual(zero.candidates, []);
+	const one = parseAuditCompletion(`Review complete.\n${envelope({ schema_version: 1, verdict: "PASS_WITH_MINOR_CORRECTIONS", summary: "One durable conclusion.", durable_findings: [{ title: "Projection ownership", conclusion: "The canonical projection owner is explicit.", evidence: ["src/projection.js", "test/projection.test.js"], durable: true }], limitations: [] })}`);
+	assert.equal(one.status, "parsed"); assert.equal(one.candidates.length, 1); assert.equal(one.verdict, "PASS_WITH_MINOR_CORRECTIONS");
+	assert.equal(parseAuditCompletion("no envelope").status, "missing");
+	assert.equal(parseAuditCompletion("<WAYFINDER_AUDIT_RESULT>{bad}</WAYFINDER_AUDIT_RESULT>").status, "malformed");
+	assert.match(parseAuditCompletion(`${envelope({ schema_version: 1, verdict: "PASS", summary: "ok", durable_findings: [], limitations: [] })}${envelope({ schema_version: 1, verdict: "PASS", summary: "again", durable_findings: [], limitations: [] })}`).reason, /multiple/);
+	assert.equal(parseAuditCompletion(envelope({ schema_version: 1, verdict: "NOPE", summary: "ok", durable_findings: [], limitations: [] })).status, "malformed");
+	assert.equal(parseAuditCompletion(envelope({ schema_version: 2, verdict: "PASS", summary: "ok", durable_findings: [], limitations: [] })).status, "malformed");
+	assert.equal(parseAuditCompletion(envelope({ schema_version: 1, verdict: "PASS", summary: "ok", durable_findings: [{ title: "x", conclusion: "y", evidence: ["/tmp/out"], durable: true }], limitations: [] })).status, "parsed");
+	assert.equal(parseAuditCompletion(envelope({ schema_version: 1, verdict: "PASS", summary: "ok", durable_findings: [{ title: "x", conclusion: "y", evidence: ["../outside"], durable: true }], limitations: [] })).candidates.length, 0);
+});
+
+test("Pi extracts only the final assistant audit completion envelope", () => {
+	const result = extractAuditExecutionResult([
+		{ role: "assistant", content: "intermediate prose" },
+		{ role: "tool", content: "ignored" },
+		{ role: "assistant", content: [{ type: "text", text: "done\n" }, { type: "text", text: '<WAYFINDER_AUDIT_RESULT>{"schema_version":1,"verdict":"PASS","summary":"done","durable_findings":[],"limitations":[]}</WAYFINDER_AUDIT_RESULT>' }] },
+	]);
+	assert.equal(result.parse_status, "parsed"); assert.equal(result.structured_result.verdict, "PASS");
+	assert.equal(extractAuditExecutionResult([{ role: "assistant", content: "PASS" }]).parse_status, "missing");
+});
+
+test("audit mutation circuit breaker spans filenames and tool kinds", async () => {
+	let aborted = 0;
+	const h = makePi(); await loadExtension(h.pi, "audit-circuit-breaker"); await h.commands.audit.handler("inspect", h.ctx());
+	const ctx = { abort: () => { aborted += 1; } };
+	const first = await h.handlers.tool_call({ toolName: "write", input: { path: "report.md" } }, ctx);
+	const second = await h.handlers.tool_call({ toolName: "edit", input: { path: "report.json" } }, ctx);
+	const third = await h.handlers.tool_call({ toolName: "bash", input: { command: "touch report3.md" } }, ctx);
+	assert.match(first.reason, /WAYFINDER_AUDIT_RESULT/); assert.match(second.reason, /another filename/); assert.equal(third.terminate, true); assert.equal(aborted, 1);
+	const evidence = h.entries.filter((entry) => entry.customType === "brfx-sextant-control-plane" && entry.data.type === "blocked-repository-mutation");
+	assert.deepEqual(evidence.map((entry) => entry.data.count), [1, 2, 3]); assert.equal(evidence.at(-1).data.circuitBreaker.status, "exhausted");
 });
 
 test("repository semantic prompts delegate Concept discovery to the harness", async () => {
@@ -594,6 +632,7 @@ test("governed verification runs after the model turn, grounds the follow-up, an
 		await loadExtension(h.pi, "audit-verification");
 		await h.commands.audit.handler("inspect", h.ctx(root));
 		assert.equal(h.messages.length, 1);
+		await h.handlers.agent_end({ messages: [{ role: "assistant", content: '<WAYFINDER_AUDIT_RESULT>{"schema_version":1,"verdict":"PASS","summary":"verified","durable_findings":[],"limitations":[]}</WAYFINDER_AUDIT_RESULT>' }] });
 		await h.handlers.agent_settled({}, h.ctx(root));
 		assert.equal(h.messages.length, 2);
 		assert.match(h.messages[1], /check: PASS/);
@@ -651,7 +690,7 @@ test("reference composition root wires the real repository VerificationPort by d
 		const calls = [];
 		const stack = createWayfinderReferenceStack({ runner: { run: async (command, args, cwd) => { calls.push({ command, args, cwd }); return result("pass"); } }, pi: { sendUserMessage: async () => {} } });
 		const task = createGovernedTask({ workflowKind: "audit", repositoryRoot: root, workItem: { workItemId: "WRK-COMPOSE" }, intent: "audit", governingPrompt: "prompt", mutationPolicy: "audit-read-only" });
-		const completion = await stack.core.completeExecution(task, { status: "completed", adapter: "fake" }, { state: {} });
+		const completion = await stack.core.completeExecution(task, { status: "completed", adapter: "fake", structured_result: { schema_version: 1, verdict: "PASS", summary: "ok", durable_findings: [], limitations: [] } }, { state: {} });
 		assert.equal(completion.verification.status, "completed"); assert.equal(calls[0].command, "verify"); assert.equal(calls[0].cwd, root);
 	} finally { await rm(root, { recursive: true, force: true }); }
 });
@@ -670,7 +709,8 @@ test("workflow core owns authoritative verification after agent execution", asyn
 		evidence: { record: () => {} },
 	});
 	const task = await core.prepareGovernedTask({ workflowKind: "audit", repositoryRoot: "/repo", intent: "exact", mutationPolicy: "audit-read-only" });
-	const result = await core.completeExecution(task, { status: "completed", adapter: "fake" }, { state: {}, onState: (state) => states.push(state) });
+	const auditResult = '<WAYFINDER_AUDIT_RESULT>{"schema_version":1,"verdict":"PASS","summary":"ok","durable_findings":[],"limitations":[]}</WAYFINDER_AUDIT_RESULT>';
+	const result = await core.completeExecution(task, { status: "completed", adapter: "fake", assistant_text: auditResult }, { state: {}, onState: (state) => states.push(state) });
 	assert.equal(calls.length, 1);
 	assert.equal(result.workflowState, "verification_complete");
 	assert.equal(result.state.execution.status, "completed");
@@ -679,6 +719,8 @@ test("workflow core owns authoritative verification after agent execution", asyn
 	const skipped = await core.completeExecution(task, { status: "failed", adapter: "fake" }, { state: {} });
 	assert.equal(skipped.workflowState, "failed");
 	assert.equal(calls.length, 1);
+	const incomplete = await core.completeExecution(task, { status: "completed", adapter: "fake", assistant_text: "PASS" }, { state: {} });
+	assert.equal(incomplete.workflowState, "unverified"); assert.equal(incomplete.verification.status, "not_run"); assert.equal(calls.length, 1);
 });
 
 test("verified audit records accepted findings through WorkContext and restoration skips duplicates", async () => {
@@ -691,7 +733,7 @@ test("verified audit records accepted findings through WorkContext and restorati
 		evidence: { record: () => {} },
 	});
 	const task = await core.prepareGovernedTask({ workflowKind: "audit", repositoryRoot: "/repo", intent: "exact", mutationPolicy: "audit-read-only" });
-	const execution = { status: "completed", auditResult: { durableFindingCandidates: [{ title: "Ownership", conclusion: "One owner is evident.", evidence: ["src/owner.js"] }] } };
+	const execution = { status: "completed", structured_result: { schema_version: 1, verdict: "PASS", summary: "One durable conclusion.", durable_findings: [{ title: "Ownership", conclusion: "One owner is evident.", evidence: ["src/owner.js"], durable: true }], limitations: [] } };
 	const first = await core.completeExecution(task, execution, { state: {} });
 	assert.equal(recorded.length, 1); assert.equal(first.state.auditPersistence.finalFindingCount, 1);
 	const second = await core.completeExecution(task, execution, { state: first.state });
