@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
-import { buildOrientationProjection, buildArchitecturalOrientationProjection, composeGovernedPrompt, createWorkflowTiming, deriveRuleFamilyCandidates, discoverLatestWorkItem, discoverSextantConfig, elapsedForTiming, finishWorkflowTiming, formatElapsed, isMutatingBash, orientWithSextant, parseOrientationInventory, resolveAmendWorkItem, restoreControlPlaneState, selectDirectArchitectures, selectDirectConcepts, selectDirectRules, selectRuleFamilies, transitionToGovernedTurn, updateWorkflowPhase } from "../src/control-plane.js";
+import { analyzeDirectRules, buildOrientationProjection, buildArchitecturalOrientationProjection, composeGovernedPrompt, createWorkflowTiming, deriveRuleFamilyCandidates, discoverLatestWorkItem, discoverSextantConfig, discoverVerificationConfig, elapsedForTiming, finishWorkflowTiming, formatElapsed, formatVerificationResults, isMutatingBash, orientWithSextant, parseOrientationInventory, resolveAmendWorkItem, restoreControlPlaneState, runVerification, selectDirectArchitectures, selectDirectConcepts, selectDirectRules, selectRuleFamilies, transitionToGovernedTurn, updateWorkflowPhase } from "../src/control-plane.js";
 
 const result = (stdout, code = 0, stderr = "") => ({ stdout, stderr, code });
 const brfxOutput = (id = "WRK-01TEST--bounded") => JSON.stringify({ applied_changes: [{ path: `docs/work/${id}/seed.md`, operation: "create_file" }] });
@@ -54,6 +56,7 @@ test("/work retries reuse unresolved Work Item and reject conflicting intent", a
 test("completed workflow permits a new Work Item", async () => {
 	const h = makePi(); await loadExtension(h.pi, "work-after-complete");
 	await h.commands.implement.handler("first", h.ctx());
+	await h.handlers.agent_settled({}, h.ctx());
 	await h.commands.work.handler("second", h.ctx());
 	assert.equal(h.executions.filter((x) => x.command === "brfx").length, 2);
 });
@@ -138,6 +141,7 @@ test("/amend fails clearly because the installed BRFX CLI has no amendment opera
 test("completed implementation remains the implicit /amend target without creating another Work Item", async () => {
 	const h = makePi({ workItemId: "WRK-COMPLETED" }); await loadExtension(h.pi, "amend-completed");
 	await h.commands.implement.handler("completed task", h.ctx());
+	await h.handlers.agent_settled({}, h.ctx());
 	const brfxCount = h.executions.filter((x) => x.command === "brfx").length;
 	const completedState = h.entries.filter((entry) => entry.customType === "brfx-sextant-control-plane-state").at(-1).data;
 	assert.equal(completedState.activeWorkflow, undefined);
@@ -152,9 +156,11 @@ test("completed implementation remains the implicit /amend target without creati
 test("completed Work Item association survives restoration and the latest completion wins", async () => {
 	const first = makePi({ workItemId: "WRK-FIRST" }); await loadExtension(first.pi, "amend-restore-first");
 	await first.commands.implement.handler("first task", first.ctx());
+	await first.handlers.agent_settled({}, first.ctx());
 	const second = makePi({ workItemId: "WRK-SECOND" }); await loadExtension(second.pi, "amend-restore-second");
 	await second.handlers.session_start({}, { sessionManager: { getEntries: () => first.entries } });
 	await second.commands.implement.handler("second task", second.ctx());
+	await second.handlers.agent_settled({}, second.ctx());
 	const third = makePi(); await loadExtension(third.pi, "amend-restore-third");
 	await third.handlers.session_start({}, { sessionManager: { getEntries: () => second.entries } });
 	await third.commands.amend.handler("amend latest", third.ctx());
@@ -435,4 +441,88 @@ test("architecture and rule orientation is front-loaded with byte-preserved asse
 test("zero architectural vocabulary matches explicitly without failing orientation", () => {
 	const projection = buildArchitecturalOrientationProjection("nothing", { directConcepts: [], relatedConcepts: [], directArchitectures: [], directRules: [], ruleFamilies: [], structuralContext: [] });
 	assert.match(projection.text, /No repository-declared architectural vocabulary matched deterministically/);
+});
+
+test("rule title matching rejects generic single-token noise while preserving IDs and strong overlap evidence", () => {
+	const inventory = { rule_details: [
+		{ id: "MUT001", title: "Mutation tests preserve behavior" },
+		{ id: "MUT002", title: "Mutation tests preserve canonical behavior" },
+		{ id: "SAP001", title: "Transports may not import projections" },
+		{ id: "XYZ001", title: "Selection canonical boundary" },
+		{ id: "XYZ002", title: "Selection ownership invariant" },
+	] };
+	assert.deepEqual(selectDirectRules("tests", inventory), []);
+	assert.deepEqual(selectDirectRules("behavior", inventory), []);
+	assert.deepEqual(selectDirectRules("MUT001", inventory).map((rule) => rule.id), ["MUT001"]);
+	assert.deepEqual(selectDirectRules("selection canonical boundary ownership invariant", inventory).map((rule) => rule.id), ["XYZ001", "XYZ002"]);
+	const analysis = analyzeDirectRules("behavior", inventory);
+	assert.ok(analysis.rejected.every((rule) => rule.match.reason.startsWith("rejected:")));
+	assert.ok(Object.hasOwn(analysis.frequencies, "behavior"));
+});
+
+test("verification configuration runs exact phases, persists statuses, and grounds the report", async () => {
+	const root = await mkdtemp(join(tmpdir(), "wayfinder-verification-"));
+	try {
+		await writeFile(join(root, "wayfinder.json"), JSON.stringify({ verification: { phases: [
+			{ id: "analyzer_compiler", command: "npm", args: ["run", "check"], required: true },
+			{ id: "architecture_audit", command: "sextant", args: ["audit"], required: true },
+			{ id: "focused_tests", required: false },
+		] } }), "utf8");
+		const config = await discoverVerificationConfig(root);
+		assert.equal(config.phases.length, 3);
+		const calls = [];
+		let clock = 1000;
+		const state = { workflowKind: "audit", workItemId: "WRK-VERIFY" };
+		let next;
+		next = await runVerification(root, { run: async (command, args, cwd) => { calls.push({ command, args, cwd }); clock += 25; return { code: command === "npm" ? 0 : 2, stdout: "out", stderr: command === "npm" ? "" : "bad" }; } }, state, (value) => { next = value; }, () => {}, () => clock++);
+		assert.deepEqual(calls.map((call) => call.command), ["npm", "sextant"]);
+		assert.equal(next.verification.phases[0].status, "passed");
+		assert.equal(next.verification.phases[1].status, "failed");
+		assert.equal(next.verification.phases[2].status, "not_run");
+		assert.equal(next.verification.overall_result, "FAIL");
+		assert.ok(next.verification.phases[0].elapsed_ms >= 0);
+		const report = formatVerificationResults(next.verification);
+		assert.match(report, /analyzer_compiler: PASS/);
+		assert.match(report, /architecture_audit: FAIL/);
+		assert.match(report, /focused_tests: NOT_RUN/);
+		assert.match(report, /Do not upgrade NOT_RUN to PASS/);
+	} finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test("verification preserves NOT_RUN without configuration and blocks mutating shell commands", async () => {
+	const root = await mkdtemp(join(tmpdir(), "wayfinder-verification-empty-"));
+	try {
+		const state = { workflowKind: "audit", workItemId: "WRK-NO-CONFIG" };
+		const next = await runVerification(root, { run: async () => { throw new Error("must not run"); } }, state, () => {}, () => {});
+		assert.equal(next.verification.overall_result, "NOT_RUN");
+		assert.equal(next.verification.status, "not_configured");
+		assert.equal(isMutatingBash("touch should-not-run"), true);
+	} finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test("governed verification runs after the model turn, grounds the follow-up, and preserves audit read-only policy", async () => {
+	const root = await mkdtemp(join(tmpdir(), "wayfinder-extension-verification-"));
+	try {
+		await writeFile(join(root, "wayfinder.json"), JSON.stringify({ verification: { phases: [{ id: "check", command: "verify", args: [], required: true }] } }), "utf8");
+		const h = makePi({ exec: async (command, args) => {
+			if (command === "brfx") return result(brfxOutput("WRK-VERIFY-AUDIT"));
+			if (args[0] === "explain") return result("{}");
+			if (args[0] === "prompt") return result("assembled audit");
+			if (command === "verify") return result("verified output");
+			return result("ok");
+		} });
+		await loadExtension(h.pi, "audit-verification");
+		await h.commands.audit.handler("inspect", h.ctx(root));
+		assert.equal(h.messages.length, 1);
+		await h.handlers.agent_settled({}, h.ctx(root));
+		assert.equal(h.messages.length, 2);
+		assert.match(h.messages[1], /check: PASS/);
+		assert.match(h.messages[1], /Do not upgrade NOT_RUN to PASS/);
+		assert.equal((await h.handlers.tool_call({ toolName: "write", input: {} })).block, true);
+		await h.handlers.agent_settled({}, h.ctx(root));
+		const state = h.entries.filter((entry) => entry.customType === "brfx-sextant-control-plane-state").at(-1).data;
+		assert.equal(state.activeWorkflow, undefined);
+		assert.equal(state.lastCompletedWorkItem.verification.status, "completed");
+		assert.ok(state.lastCompletedWorkItem.timing.phases.verification.elapsed_ms >= 0);
+	} finally { await rm(root, { recursive: true, force: true }); }
 });

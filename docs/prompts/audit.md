@@ -17,6 +17,8 @@ Use the harness-provided architectural orientation first. Consume its Concepts, 
 
 Distinguish facts directly supported by repository or Sextant evidence from inference. Identify relevant ownership boundaries, architecture compliance concerns, duplication, policy gaps, and the specific audit concerns requested by the seed. Report supporting paths and evidence for each finding. Report uncertainty and limitations explicitly. Separate pre-existing findings from task-specific findings where applicable.
 
+Wayfinder owns configured repository verification after the governed audit turn. Treat the structured harness verification results as authoritative; do not claim a check passed unless it is present as `PASS`, do not upgrade `NOT_RUN`, and do not hide failures or advisories.
+
 Do not edit, write, delete, rename, format, generate, or otherwise mutate repository files. Do not run mutating commands. Do not perform opportunistic cleanup. Do not create, modify, or supersede an ADR without explicit human approval. Do not create a Work Item; the control plane owns that lifecycle.
 
 ## Final report

@@ -28,7 +28,7 @@ The package manifest exposes `extensions/` through Pi's supported `pi` package m
 
 `/implement <intent>` is the composed implementation workflow: Work Item → orientation → `implement` assembly → governed Pi turn → implementation mutation policy.
 
-`/audit <intent>` is the composed read-only workflow: Work Item → orientation → `audit` assembly → governed Pi turn. Its mutation policy remains closed after transition. The repository-owned audit prompt is assembled by Sextant and requires an evidence-backed report without repository mutation.
+`/audit <intent>` is the composed read-only workflow: Work Item → orientation → `audit` assembly → governed Pi turn → harness verification. Its mutation policy remains closed throughout, including verification. The repository-owned audit prompt is assembled by Sextant and requires an evidence-backed report without repository mutation.
 
 `/amend <intent>` resolves the Work Item associated with the active workflow or most recently completed workflow, then falls back to the greatest canonical BRFX Work Item ULID under the current repository's `docs/work/` when a new Pi session has no Wayfinder entries. It then enters the BRFX amendment boundary. The installed BRFX CLI currently exposes `work new`, `work finding`, and `work run`, but no supported amendment operation, so this command reports that capability gap without creating or modifying amendment files. It does not create a Work Item.
 
@@ -55,6 +55,10 @@ After BRFX succeeds, the extension immediately persists the exact intent, finger
 Before the transition, Pi's `tool_call` hook blocks `write`, `edit`, and common mutating bash commands. Arbitrary shell programs cannot be proven read-only from a command string, so the boundary is conservative but necessarily heuristic for bash; this limitation is recorded in control-plane evidence and does not weaken the built-in write/edit block.
 
 Evidence is persisted as a non-model custom session entry, without storing the assembled prompt body: exact intent and fingerprint, repository inventory, direct/related Concept selection and reasons, targeted Concept command/results, architecture membership, bounded projection and truncation state, Work Item ID, canonical seed path, prompt/transition state, gate state, and failures. Compatible successful orientation is reused on retry/restoration; a different exact intent cannot reuse stale orientation.
+
+## Harness-owned verification
+
+After the governed model turn settles, Wayfinder reads explicit repository-owned verification metadata from `wayfinder.json` or `.wayfinder.json`, runs only its configured commands through Pi's execution API, and persists each phase's command, arguments, cwd, output, exit status, duration, required flag, and result. Missing configuration is represented as `NOT_RUN`, never as `PASS`. Required failures prevent verified workflow completion. The current repository configuration covers analyzer/compiler checks, Sextant architecture check/audit, diff checking, and broad tests; focused tests remain explicitly not configured. Wayfinder does not infer failure causality or call a failure pre-existing without deterministic repository evidence. The final model handoff receives the structured results and is instructed not to invent or upgrade them. `/audit` remains read-only during verification.
 
 ## Governed-workflow timing
 

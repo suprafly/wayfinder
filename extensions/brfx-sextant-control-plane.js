@@ -17,6 +17,8 @@ import {
 	finishWorkflowTiming,
 	elapsedForTiming,
 	formatElapsed,
+	runVerification,
+	formatVerificationResults,
 } from "../src/control-plane.js";
 
 export default function (pi) {
@@ -66,12 +68,13 @@ export default function (pi) {
 			runtime.state = state;
 			persistState(state);
 		}
-		if (notify && runtime.ctx?.ui?.notify) runtime.ctx.ui.notify(`Wayfinder · ${runtime.kind} · ${formatElapsed(timing.elapsed_ms)}${status === "failed" ? " · failed" : ""}`, status === "failed" ? "error" : "info");
+		const outcome = runtime.state?.verification?.status === "completed" ? "verified" : runtime.state?.verification?.status === "failed" ? "verification failed" : "unverified";
+		if (notify && runtime.ctx?.ui?.notify) runtime.ctx.ui.notify(`Wayfinder · ${runtime.kind} · ${formatElapsed(timing.elapsed_ms)} · ${status === "failed" ? "failed" : outcome}`, status === "failed" || outcome === "verification failed" ? "error" : "info");
 		if (timingRuntime === runtime) timingRuntime = undefined;
 	};
 
 	const persistState = (state) => {
-		if (state.status === "completed") {
+		if (state.status === "completed" || state.workflowState === "complete") {
 			lastCompletedWorkItem = state;
 			activeWorkflow = undefined;
 		} else {
@@ -105,7 +108,23 @@ export default function (pi) {
 		if (timingRuntime?.governed) renderTimingStatus();
 	});
 	pi.on("agent_settled", async () => {
-		if (timingRuntime?.governed) finishTiming(timingRuntime, "completed");
+		if (!timingRuntime?.governed) return;
+		if (!timingRuntime.verificationReportSent) {
+			timingRuntime.state = updatePhase(timingRuntime, timingRuntime.state, "verification", "start");
+			timingRuntime.state = await runVerification(timingRuntime.ctx.cwd, runner(timingRuntime.ctx), timingRuntime.state, persistState, recordEvidence);
+			timingRuntime.timing = timingRuntime.state.timing;
+			timingRuntime.state = updatePhase(timingRuntime, timingRuntime.state, "verification", "end");
+			if (timingRuntime.state.verification?.status !== "not_configured") {
+				timingRuntime.verificationReportSent = true;
+				await pi.sendUserMessage(formatVerificationResults(timingRuntime.state.verification), { deliverAs: "followUp", expandPromptTemplates: false });
+				return;
+			}
+		}
+		const failed = timingRuntime.state?.verification?.status === "failed";
+		const finalState = { ...timingRuntime.state, status: failed ? "verification_failed" : "completed", workflowState: failed ? "verification_failed" : "complete", verificationState: timingRuntime.state?.verification?.status ?? "not_configured" };
+		persistState(finalState);
+		timingRuntime.state = finalState;
+		finishTiming(timingRuntime, failed ? "failed" : "completed");
 	});
 	pi.on("session_shutdown", async () => {
 		clearTimingTimer();

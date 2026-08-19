@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { access, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { access, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
@@ -18,6 +18,7 @@ export const DIRECT_ARCHITECTURE_CAP = 2;
 export const DIRECT_RULE_CAP = 5;
 export const MATCHED_RULE_FAMILY_CAP = 3;
 export const RULE_FAMILY_RULE_CAP = 6;
+export const VERIFICATION_CONFIG_FILES = ["wayfinder.json", ".wayfinder.json"];
 export const RELATED_CONCEPT_CAP = 2;
 export const ORIENTATION_PROJECTION_MAX_BYTES = 12000;
 export const TIMED_WORKFLOW_KINDS = new Set(["implement", "audit", "amend"]);
@@ -152,6 +153,94 @@ export async function discoverSextantConfig(cwd) {
 	return undefined;
 }
 
+export async function discoverVerificationConfig(cwd) {
+	for (const relativePath of VERIFICATION_CONFIG_FILES) {
+		const path = resolve(cwd, relativePath);
+		try {
+			const source = await readFile(path, "utf8");
+			let parsed;
+			try { parsed = JSON.parse(source); } catch { throw new ControlPlaneError(`Wayfinder verification configuration ${relativePath} is not valid JSON`); }
+			const phases = parsed?.verification?.phases;
+			if (!Array.isArray(phases)) throw new ControlPlaneError(`Wayfinder verification configuration ${relativePath} must define verification.phases[]`);
+			return { path, phases: phases.map((phase, index) => {
+				if (!phase || typeof phase.id !== "string" || !/^[a-z0-9][a-z0-9_-]*$/.test(phase.id)) throw new ControlPlaneError(`Wayfinder verification phase ${index + 1} has an invalid id`);
+				if (phase.command !== undefined && (typeof phase.command !== "string" || !phase.command)) throw new ControlPlaneError(`Wayfinder verification phase ${phase.id} has an invalid command`);
+				if (phase.args !== undefined && (!Array.isArray(phase.args) || phase.args.some((arg) => typeof arg !== "string"))) throw new ControlPlaneError(`Wayfinder verification phase ${phase.id} has invalid args`);
+				return { id: phase.id, command: phase.command, args: phase.args ?? [], required: phase.required !== false, description: typeof phase.description === "string" ? phase.description : undefined };
+			}) };
+		} catch (error) {
+			if (error?.code === "ENOENT") continue;
+			throw error;
+		}
+	}
+	return undefined;
+}
+
+function verificationPhaseResult(phase, status, extra = {}) {
+	return { id: phase.id, status, required: phase.required, command: phase.command, args: phase.args, ...extra };
+}
+
+export function formatVerificationResults(verification) {
+	const lines = ["# Wayfinder verification results", ""];
+	for (const phase of verification?.phases ?? []) {
+		const label = phase.status === "passed" ? "PASS" : phase.status === "failed" ? "FAIL" : "NOT_RUN";
+		const detail = phase.status === "failed" ? ` — ${phase.error ?? `exit ${phase.exit_code}`}` : phase.status === "not_run" ? ` — ${phase.reason ?? "not configured"}` : "";
+		lines.push(`${phase.id}: ${label}${detail}`);
+	}
+	if (verification?.error) lines.push(`configuration: FAIL — ${verification.error}`);
+	lines.push("", `overall verification result: ${verification?.overall_result ?? "NOT_RUN"}`, "Report these results exactly. Do not claim checks that are not present. Do not upgrade NOT_RUN to PASS. Do not hide failures or advisories. Do not modify the repository during this final reporting turn.");
+	return lines.join("\n");
+}
+
+export async function runVerification(cwd, runner, state, onState, onEvidence, now = () => Date.now()) {
+	const startedAtMs = now();
+	let config;
+	try {
+		config = await discoverVerificationConfig(cwd);
+	} catch (error) {
+		const completedAt = new Date(now()).toISOString();
+		const verification = { status: "failed", overall_result: "FAIL", started_at: new Date(startedAtMs).toISOString(), completed_at: completedAt, phases: [], error: error instanceof Error ? error.message : String(error) };
+		const next = { ...state, verification, verificationState: "failed" };
+		onState(next);
+		onEvidence({ commandKind: state.workflowKind, workItemId: state.workItemId, verification, verificationReport: formatVerificationResults(verification) });
+		return next;
+	}
+	if (!config) {
+		const verification = { status: "not_configured", overall_result: "NOT_RUN", started_at: new Date(startedAtMs).toISOString(), completed_at: new Date(now()).toISOString(), config_path: undefined, phases: [] };
+		const next = { ...state, verification, verificationState: "not_configured" };
+		onState(next);
+		onEvidence({ commandKind: state.workflowKind, workItemId: state.workItemId, verification, verificationReport: formatVerificationResults(verification) });
+		return next;
+	}
+	const phases = [];
+	for (const phase of config.phases) {
+		if (!phase.command) {
+			phases.push(verificationPhaseResult(phase, "not_run", { reason: "not configured" }));
+			continue;
+		}
+		const phaseStartedMs = now();
+		const command = [phase.command, ...phase.args];
+		if ((phase.command === "bash" || phase.command === "sh") && isMutatingBash(phase.args.join(" "))) {
+			phases.push(verificationPhaseResult(phase, "failed", { command, cwd, started_at: new Date(phaseStartedMs).toISOString(), completed_at: new Date(now()).toISOString(), elapsed_ms: Math.max(0, now() - phaseStartedMs), error: "blocked mutating verification command" }));
+			continue;
+		}
+		try {
+			const result = await runner.run(phase.command, phase.args, cwd);
+			const completedMs = now();
+			phases.push(verificationPhaseResult(phase, result.code === 0 ? "passed" : "failed", { command, cwd, stdout: result.stdout, stderr: result.stderr, exit_code: result.code, started_at: new Date(phaseStartedMs).toISOString(), completed_at: new Date(completedMs).toISOString(), elapsed_ms: Math.max(0, completedMs - phaseStartedMs), ...(result.code === 0 ? {} : { error: `exit ${result.code}` }) }));
+		} catch (error) {
+			const completedMs = now();
+			phases.push(verificationPhaseResult(phase, "failed", { command, cwd, started_at: new Date(phaseStartedMs).toISOString(), completed_at: new Date(completedMs).toISOString(), elapsed_ms: Math.max(0, completedMs - phaseStartedMs), error: error instanceof Error ? error.message : String(error) }));
+		}
+	}
+	const requiredFailures = phases.filter((phase) => phase.required && phase.status !== "passed");
+	const verification = { status: requiredFailures.length ? "failed" : "completed", overall_result: requiredFailures.length ? "FAIL" : "PASS", config_path: config.path, started_at: new Date(startedAtMs).toISOString(), completed_at: new Date(now()).toISOString(), phases };
+	const next = { ...state, verification, verificationState: verification.status };
+	onState(next);
+	onEvidence({ commandKind: state.workflowKind, workItemId: state.workItemId, verification, verificationReport: formatVerificationResults(verification) });
+	return next;
+}
+
 const output = (result) => [result.stdout, result.stderr].filter(Boolean).join("\n").trim();
 const parseJson = (result, label) => {
 	if (result.code !== 0) throw new ControlPlaneError(`${label} failed (exit ${result.code}): ${output(result)}`);
@@ -185,10 +274,16 @@ export function parseOrientationInventory(inventory) {
 	};
 }
 
+function tokenEquivalent(left, right) {
+	if (left === right) return true;
+	const singular = (value) => value.endsWith("ies") ? `${value.slice(0, -3)}y` : value.endsWith("es") ? value.slice(0, -2) : value.endsWith("s") ? value.slice(0, -1) : value;
+	return singular(left) === singular(right);
+}
+
 function containsWholePhrase(intentWords, phraseWords) {
 	if (phraseWords.length === 0 || phraseWords.length > intentWords.length) return false;
 	for (let index = 0; index <= intentWords.length - phraseWords.length; index += 1) {
-		if (phraseWords.every((word, offset) => word === intentWords[index + offset])) return true;
+		if (phraseWords.every((word, offset) => tokenEquivalent(word, intentWords[index + offset]))) return true;
 	}
 	return false;
 }
@@ -240,25 +335,47 @@ export function selectDirectArchitectures(intent, inventory, cap = DIRECT_ARCHIT
 
 const RULE_TITLE_STOPWORDS = new Set(["a", "an", "and", "are", "be", "by", "for", "from", "in", "is", "may", "must", "not", "of", "on", "or", "the", "to", "use", "with"]);
 
-export function selectDirectRules(intent, inventory, cap = DIRECT_RULE_CAP) {
+function ruleTitleFrequencies(rules) {
+	const frequencies = new Map();
+	for (const rule of rules ?? []) {
+		for (const token of new Set(normalizeWords(rule?.title))) {
+			if (RULE_TITLE_STOPWORDS.has(token)) continue;
+			frequencies.set(token, (frequencies.get(token) ?? 0) + 1);
+		}
+	}
+	return Object.fromEntries([...frequencies.entries()].sort(([left], [right]) => left.localeCompare(right)));
+}
+
+function ruleTitleCandidate(intentWords, rule, frequencies) {
+	const titleWords = normalizeWords(rule.title);
+	const titlePhraseMatch = containsWholePhrase(intentWords, titleWords);
+	const overlap = [...new Set(titleWords.filter((word) => !RULE_TITLE_STOPWORDS.has(word) && intentWords.includes(word)))];
+	const distinctive = overlap.filter((word) => (frequencies[word] ?? 0) === 1 && word.length >= 4);
+	if (titlePhraseMatch) return { accepted: true, score: 1, reason: "exact normalized whole-title phrase match", overlap, distinctive };
+	if (distinctive.length >= 2) return { accepted: true, score: 2, reason: `multiple distinctive title-token matches: ${distinctive.join(", ")}`, overlap, distinctive };
+	return { accepted: false, score: Number.POSITIVE_INFINITY, reason: overlap.length ? `rejected: title overlap lacks an exact phrase or two distinctive repository tokens (${overlap.join(", ")})` : "rejected: no declared rule vocabulary match", overlap, distinctive };
+}
+
+export function analyzeDirectRules(intent, inventory, cap = DIRECT_RULE_CAP) {
 	const intentWords = normalizeWords(intent);
-	const intentWordSet = new Set(intentWords);
+	const frequencies = ruleTitleFrequencies(inventory?.rule_details);
 	const candidates = [];
 	for (const rule of inventory?.rule_details ?? []) {
 		if (!rule || typeof rule.id !== "string") continue;
-		const idMatch = containsWholePhrase([...intentWords], normalizeWords(rule.id));
-		const titleWords = normalizeWords(rule.title);
-		const titleMatches = titleWords.filter((word) => !RULE_TITLE_STOPWORDS.has(word) && intentWordSet.has(word));
-		if (!idMatch && titleMatches.length === 0) continue;
-		const sourceField = idMatch ? "id" : "title";
-		candidates.push({
-			id: rule.id,
-			title: typeof rule.title === "string" ? rule.title : rule.id,
-			score: idMatch ? 0 : 1,
-			match: { sourceField, reason: idMatch ? `whole-token rule ID match: ${rule.id}` : `declared rule title token match: ${titleMatches.sort().join(", ")}` },
-		});
+		const idMatch = containsWholePhrase(intentWords, normalizeWords(rule.id));
+		const title = ruleTitleCandidate(intentWords, rule, frequencies);
+		if (!idMatch && !title.accepted) {
+			candidates.push({ id: rule.id, title: typeof rule.title === "string" ? rule.title : rule.id, selected: false, score: Number.isFinite(title.score) ? title.score : null, match: { sourceField: "title", reason: title.reason } });
+			continue;
+		}
+		candidates.push({ id: rule.id, title: typeof rule.title === "string" ? rule.title : rule.id, selected: true, score: idMatch ? 0 : title.score, match: { sourceField: idMatch ? "id" : "title", reason: idMatch ? `whole-token rule ID match: ${rule.id}` : title.reason } });
 	}
-	return candidates.sort((left, right) => left.score - right.score || left.id.localeCompare(right.id)).slice(0, cap);
+	const selected = candidates.filter((candidate) => candidate.selected).sort((left, right) => left.score - right.score || left.id.localeCompare(right.id));
+	return { selected: selected.slice(0, cap), rejected: candidates.filter((candidate) => !candidate.selected).sort((left, right) => left.id.localeCompare(right.id)), frequencies, truncated: selected.length > cap };
+}
+
+export function selectDirectRules(intent, inventory, cap = DIRECT_RULE_CAP) {
+	return analyzeDirectRules(intent, inventory, cap).selected;
 }
 
 function deriveRuleFamilies(rules) {
@@ -471,7 +588,7 @@ function ensureWorkflowCompatibility(active, kind, intent) {
 export async function establishWork(intent, cwd, runner, active, onState, onEvidence, workflowKind = "work", timing) {
 	if (intent.trim().length === 0) throw new ControlPlaneError(`/${workflowKind} requires human intent`);
 	ensureWorkflowCompatibility(active, workflowKind, intent);
-	if (active && active.status === "unresolved" && sameIntent(active, intent)) {
+	if (active && active.status !== "completed" && sameIntent(active, intent)) {
 		const reusableTiming = active.workflowKind === workflowKind && active.timing?.status === "active" ? active.timing : timing;
 		const reused = { ...active, workflowKind, timing: reusableTiming, mutationPolicy: MUTATION_POLICIES[workflowKind.toUpperCase()] ?? MUTATION_POLICIES.WORK, retryDecision: "reused" };
 		onState(reused);
@@ -528,7 +645,8 @@ export async function orientWithSextant(cwd, runner, state, onState, onEvidence)
 	const inventory = parseOrientationInventory(parseJson(result, "Sextant architectural orientation"));
 	const directMatches = selectDirectConcepts(state.intent, inventory);
 	const directArchitectureMatches = selectDirectArchitectures(state.intent, inventory);
-	const directRuleMatches = selectDirectRules(state.intent, inventory);
+	const ruleAnalysis = analyzeDirectRules(state.intent, inventory);
+	const directRuleMatches = ruleAnalysis.selected;
 	const matchedRuleFamilies = selectRuleFamilies(state.intent, inventory.rule_details);
 	const explanations = [];
 	for (const match of directMatches) {
@@ -585,6 +703,8 @@ export async function orientWithSextant(cwd, runner, state, onState, onEvidence)
 		architectureMatchReasons: Object.fromEntries(directArchitectures.map((architecture) => [architecture.id, { ...architecture.match, score: architecture.score }])),
 		directRuleIds: directRuleMatches.map((rule) => rule.id),
 		ruleMatchReasons: Object.fromEntries(directRuleMatches.map((rule) => [rule.id, { ...rule.match, score: rule.score }])),
+		rejectedRuleMatches: ruleAnalysis.rejected,
+		ruleTitleTokenFrequencies: ruleAnalysis.frequencies,
 		ruleFamilyCandidates: deriveRuleFamilyCandidates(inventory.rule_details).map((family) => ({ id: family.id, ruleIds: family.rules.map((rule) => rule.id), reason: family.reason })),
 		matchedRuleFamilies: familyProjections.map((family) => ({ id: family.id, ruleIds: family.rules.map((rule) => rule.id), relevantRuleIds: family.relevantRules.map((rule) => rule.id), truncated: family.truncated, reason: family.reason })),
 		structuralExpansions: [...new Set(structuralContext)].sort(),
@@ -605,6 +725,9 @@ export async function orientWithSextant(cwd, runner, state, onState, onEvidence)
 		targetedArchitectures: architectureExplanations.map(({ id, result: targetedResult, ...json }) => ({ id, command: ["sextant", "explain", "architecture", id, "--root", cwd, ...(config ? ["--config", config] : []), "--format", "json"], result: targetedResult, json })),
 		directArchitectures: directArchitectures.map(({ id, title, match, score, responsibility, concepts, realization }) => ({ id, title, match, score, responsibility, concepts, realization })),
 		directRules: directRuleMatches,
+		rejectedRules: ruleAnalysis.rejected,
+		ruleTitleTokenFrequencies: ruleAnalysis.frequencies,
+		ruleMatchTruncated: ruleAnalysis.truncated,
 		ruleFamilyCandidates: deriveRuleFamilyCandidates(inventory.rule_details).map((family) => ({ id: family.id, ruleIds: family.rules.map((rule) => rule.id), reason: family.reason })),
 		matchedRuleFamilies: familyProjections.map((family) => ({ id: family.id, reason: family.reason, ruleIds: family.rules.map((rule) => rule.id), relevantRuleIds: family.relevantRules.map((rule) => rule.id), truncated: family.truncated })),
 		structuralExpansions: [...new Set(structuralContext)].sort(),
@@ -631,7 +754,7 @@ export async function transitionToGovernedTurn(prompt, state, transitioner, onSt
 	const governedPrompt = composeGovernedPrompt(state.orientationProjection, prompt);
 	const transitionAt = new Date().toISOString();
 	await transitioner.sendUserMessage(governedPrompt, { deliverAs: "followUp", expandPromptTemplates: false });
-	const next = { ...state, status: "completed", transitionState: "succeeded", transitionAt, governedMessageComposed: true, mutationPolicy: state.workflowKind === "implement" ? MUTATION_POLICIES.IMPLEMENT : state.mutationPolicy };
+	const next = { ...state, status: "verification_pending", workflowState: "verification_pending", implementationState: "complete", verificationState: "pending", verification: { status: "pending", overall_result: "NOT_RUN", phases: [] }, transitionState: "succeeded", transitionAt, governedMessageComposed: true, mutationPolicy: state.workflowKind === "implement" ? MUTATION_POLICIES.IMPLEMENT : state.mutationPolicy };
 	onState(next);
 	onEvidence({ commandKind: state.workflowKind, workItemId: state.workItemId, promptId: state.promptId, transition: { status: "succeeded", timestamp: transitionAt, orientationFirst: true, orientationBytes: Buffer.byteLength(state.orientationProjection), assembledPromptBytes: Buffer.byteLength(prompt) }, governedMessageComposed: true, mutationPolicy: next.mutationPolicy });
 	return next;
