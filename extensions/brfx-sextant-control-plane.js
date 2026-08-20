@@ -22,6 +22,7 @@ import { guardRepositoryRead } from "../src/core/repository-context.js";
 import { normalizeGeneratedMarkdown } from "../src/core/generated-text.js";
 import { writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
+import { slugifyAmendmentIntent } from "../src/core/amendment.js";
 
 export default function (pi) {
 	let activeWorkflow;
@@ -529,9 +530,10 @@ alternatives, existing_authority, supersedes, retains, evidence, and open_questi
 			}
 			if (kind === "amend") {
 				const lines = String(intent ?? "").split(/\r?\n/);
-				const slug = (lines.length > 1 ? lines.shift() : intent)?.trim();
+				const slugCandidate = lines.length > 1 ? lines.shift() : intent;
+				const slug = slugifyAmendmentIntent(slugCandidate);
 				const markdown = (lines.length > 0 ? lines.join("\n") : intent)?.trim();
-				if (!slug || !markdown) throw new ControlPlaneError("/amend requires an amendment slug on the first line and Markdown content after it.");
+				if (!markdown) throw new ControlPlaneError("/amend requires amendment Markdown content.");
 				let resolution;
 				try {
 					try {

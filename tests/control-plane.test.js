@@ -15,6 +15,7 @@ import { capabilityClassesForTools } from "../src/core/ports.js";
 import { classifyRepositoryPath, createRepositoryContext, guardRepositoryRead } from "../src/core/repository-context.js";
 import { ADR_PROPOSAL_MARKER, ADR_PROPOSAL_STATUSES, createAdrProposalWorkflow, deriveAdrEvidenceWarnings, formatAdrProposal, normalizeAdrProposal, parseAdrProposal, proposalFingerprint } from "../src/core/adr.js";
 import { ensureFinalNewline, normalizeGeneratedMarkdown } from "../src/core/generated-text.js";
+import { AMENDMENT_SLUG_MAX_LENGTH, slugifyAmendmentIntent } from "../src/core/amendment.js";
 
 const result = (stdout, code = 0, stderr = "") => ({ stdout, stderr, code });
 const brfxOutput = (id = "WRK-01TEST--bounded") => JSON.stringify({ applied_changes: [{ path: `docs/work/${id}/seed.md`, operation: "create_file" }] });
@@ -642,6 +643,34 @@ test("/amend records an amendment through canonical BRFX machinery", async () =>
 	assert.equal(h.executions.filter((x) => x.command === "brfx" && x.args[1] === "new").length, 1);
 	assert.equal(h.executions.filter((x) => x.command === "brfx" && x.args[1] === "amend").length, 1);
 	assert.equal(h.executions.find((x) => x.args[1] === "amend").args[2], "WRK-01TEST");
+	assert.equal(h.executions.find((x) => x.args[1] === "amend").args[3], "change");
+});
+
+test("amendment slugs are deterministic BRFX-safe kebab case", () => {
+	const cases = [
+		["completed ADR lifecycle dogfood.", "completed-adr-lifecycle-dogfood"],
+		["ADR dogfood: approve/reject path.", "adr-dogfood-approve-reject-path"],
+		['record "scoped authoring" result', "record-scoped-authoring-result"],
+		["adr...dogfood///complete", "adr-dogfood-complete"],
+		["  Completed   ADR   Dogfood", "completed-adr-dogfood"],
+		["ADR “approve” — completed", "adr-approve-completed"],
+		["...", "amendment"],
+	];
+	for (const [input, expected] of cases) assert.equal(slugifyAmendmentIntent(input), expected, input);
+	const long = slugifyAmendmentIntent("A ".repeat(200));
+	assert.ok(long.length <= AMENDMENT_SLUG_MAX_LENGTH);
+	assert.equal(long.endsWith("-"), false);
+	assert.match(long, /^[a-z0-9-]+$/);
+});
+
+test("amendment command passes the sanitized slug while preserving Markdown content", async () => {
+	const h = makePi(); await loadExtension(h.pi, "amend-slug-boundary");
+	await h.commands.work.handler("original", h.ctx());
+	const markdown = "ADR dogfood: approve/reject path.\n\n## Result\n\nKeep punctuation: / and \"quotes\".";
+	await h.commands.amend.handler(markdown, h.ctx());
+	const call = h.executions.find((entry) => entry.command === "brfx" && entry.args[1] === "amend");
+	assert.equal(call.args[3], "adr-dogfood-approve-reject-path");
+	assert.equal(h.seedContents.at(-1), "## Result\n\nKeep punctuation: / and \"quotes\".\n");
 });
 
 test("completed implementation remains the implicit /amend target without creating another Work Item", async () => {
