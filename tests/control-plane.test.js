@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { analyzeDirectRules, buildOrientationProjection, buildArchitecturalOrientationProjection, composeGovernedPrompt, createWorkflowTiming, deriveRuleFamilyCandidates, discoverLatestWorkItem, discoverSextantConfig, discoverVerificationConfig, elapsedForTiming, finishWorkflowTiming, formatElapsed, formatVerificationResults, isMutatingBash, isUnsafeVerificationCommand, orientWithSextant, parseOrientationInventory, recoverWorkItem, resolveAmendWorkItem, restoreControlPlaneState, runVerification, selectDirectArchitectures, selectDirectConcepts, selectDirectRules, selectRuleFamilies, transitionToGovernedTurn, updateWorkflowPhase } from "../src/control-plane.js";
+import { analyzeDirectRules, buildOrientationProjection, buildArchitecturalOrientationProjection, composeGovernedPrompt, createWorkflowTiming, deriveRuleFamilyCandidates, discoverLatestWorkItem, discoverSextantConfig, discoverVerificationConfig, elapsedForTiming, finishWorkflowTiming, formatElapsed, formatVerificationResults, GOVERNED_COMPLETION_REPORT_INSTRUCTIONS, isMutatingBash, isUnsafeVerificationCommand, orientWithSextant, parseOrientationInventory, recoverWorkItem, resolveAmendWorkItem, restoreControlPlaneState, runVerification, selectDirectArchitectures, selectDirectConcepts, selectDirectRules, selectRuleFamilies, transitionToGovernedTurn, updateWorkflowPhase } from "../src/control-plane.js";
 import { createGovernedTask } from "../src/core/governed-task.js";
 import { createWayfinderCore } from "../src/core/workflow.js";
 import { createWayfinderReferenceStack } from "../src/composition-root.js";
@@ -845,13 +845,25 @@ test("governed transition carries assembled Sextant prompt plus harness orientat
 	assert.equal(composeGovernedPrompt("orientation", assembled).endsWith(assembled), true);
 });
 
+test("governed mutation completion instructions require a host-owned final commit suggestion", async () => {
+	const messages = [];
+	await transitionToGovernedTurn("assembled", { workflowKind: "implement", repositoryRoot: "/repo", intent: "make the change", orientationProjection: "orientation", repositoryContext: {}, mutationPolicy: "implement" }, { sendUserMessage: async (prompt) => messages.push(prompt) }, () => {}, () => {});
+	assert.match(messages[0], /Suggested git commit message/);
+	assert.match(messages[0], /active repository and host instructions/);
+	assert.match(messages[0], /Wayfinder does not prescribe a commit-message style/);
+	assert.doesNotMatch(messages[0], /type:\s*what we did/);
+	assert.equal(GOVERNED_COMPLETION_REPORT_INSTRUCTIONS.includes("git commit"), true);
+});
+
 test("/implement and /audit both front-load the visible Wayfinder orientation", async () => {
 	for (const kind of ["implement", "audit"]) {
 		const h = makePi(); await loadExtension(h.pi, `front-load-${kind}`);
 		await h.commands[kind].handler("inspect the repository", h.ctx());
 		assert.match(h.messages[0], /^# Wayfinder architectural orientation/);
 		assert.ok(h.messages[0].indexOf("# Governing repository prompt") > 0);
-		assert.ok(h.messages[0].endsWith(`assembled ${kind}`));
+		assert.match(h.messages[0], new RegExp(`assembled ${kind}`));
+		if (kind === "implement") assert.match(h.messages[0], /Suggested git commit message/);
+		if (kind === "audit") assert.ok(h.messages[0].endsWith(`assembled ${kind}`));
 	}
 });
 

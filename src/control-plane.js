@@ -27,6 +27,12 @@ export const VERIFICATION_CONFIG_FILES = ["wayfinder.json", ".wayfinder.json"];
 export const RELATED_CONCEPT_CAP = 2;
 export const ORIENTATION_PROJECTION_MAX_BYTES = 12000;
 export const TIMED_WORKFLOW_KINDS = new Set(["implement", "audit", "amend", "adr"]);
+export const GOVERNED_COMPLETION_REPORT_INSTRUCTIONS = [
+	"Completion report requirement:",
+	"When this governed workflow produces a completion report and repository changes were made, end the report with the final section title `Suggested git commit message` followed by one suggested message describing the actual completed change.",
+	"Generate that message using the commit-message conventions already supplied by the active repository and host instructions. Wayfinder does not prescribe a commit-message style.",
+	"Do not create a commit or stage files; only suggest the message.",
+].join("\n");
 
 export function createWorkflowTiming(workflowKind, startedAtMs = Date.now()) {
 	const startedAt = new Date(startedAtMs).toISOString();
@@ -650,10 +656,11 @@ export function buildOrientationProjection(intent, direct, related, maxBytes = O
 	return buildArchitecturalOrientationProjection(intent, { directConcepts: direct, relatedConcepts: related }, maxBytes);
 }
 
-export function composeGovernedPrompt(orientationProjection, assembledPrompt, repositoryContext) {
+export function composeGovernedPrompt(orientationProjection, assembledPrompt, repositoryContext, options = {}) {
 	if (!orientationProjection) throw new ControlPlaneError("Cannot start a governed semantic turn without harness-owned architectural orientation.");
 	const repositorySection = repositoryContext?.presentation ?? (repositoryContext ? renderRepositoryContext(repositoryContext) : undefined);
-	return `${orientationProjection}${repositorySection ? `\n\n${repositorySection}` : ""}\n\n# Governing repository prompt\n\n${assembledPrompt}`;
+	const completionReport = options.requireCompletionReport ? `\n\n# Completion report\n\n${GOVERNED_COMPLETION_REPORT_INSTRUCTIONS}` : "";
+	return `${orientationProjection}${repositorySection ? `\n\n${repositorySection}` : ""}\n\n# Governing repository prompt\n\n${assembledPrompt}${completionReport}`;
 }
 
 export function recoverWorkItem(value, cwd) {
@@ -848,7 +855,8 @@ export async function assemblePrompt(promptId, cwd, runner, state, onState, onEv
 }
 
 export async function transitionToGovernedTurn(prompt, state, transitioner, onState, onEvidence, agentExecution) {
-	const governedPrompt = composeGovernedPrompt(state.orientationProjection, prompt, state.repositoryContext);
+	const requireCompletionReport = state.workflowKind === "implement" || (state.workflowKind === "adr" && state.adrAuthoring === true);
+	const governedPrompt = composeGovernedPrompt(state.orientationProjection, prompt, state.repositoryContext, { requireCompletionReport });
 	const transitionAt = new Date().toISOString();
 	const governedTask = createGovernedTask({
 		workflowKind: state.workflowKind,
