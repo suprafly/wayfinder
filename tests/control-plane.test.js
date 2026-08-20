@@ -14,6 +14,7 @@ import { createBrfxWorkContext } from "../src/adapters/brfx.js";
 import { capabilityClassesForTools } from "../src/core/ports.js";
 import { classifyRepositoryPath, createRepositoryContext, guardRepositoryRead } from "../src/core/repository-context.js";
 import { ADR_PROPOSAL_MARKER, ADR_PROPOSAL_STATUSES, createAdrProposalWorkflow, deriveAdrEvidenceWarnings, formatAdrProposal, normalizeAdrProposal, parseAdrProposal, proposalFingerprint } from "../src/core/adr.js";
+import { normalizeGeneratedMarkdown } from "../src/core/generated-text.js";
 
 const result = (stdout, code = 0, stderr = "") => ({ stdout, stderr, code });
 const brfxOutput = (id = "WRK-01TEST--bounded") => JSON.stringify({ applied_changes: [{ path: `docs/work/${id}/seed.md`, operation: "create_file" }] });
@@ -206,7 +207,7 @@ test("/finding requires an existing Work Item and delegates raw Markdown to BRFX
 	const findingCall = h.executions.find((call) => call.args[1] === "finding");
 	assert.equal(findingCall.args[2], "WRK-01TEST");
 	assert.equal(findingCall.args[3], "Projection Finding");
-	assert.equal(h.seedContents.at(-1), "# Projection\n\n## Finding\n\nCanonical owner.");
+	assert.equal(h.seedContents.at(-1), "# Projection\n\n## Finding\n\nCanonical owner.\n");
 	assert.match(h.notices.at(-1), /Finding recorded/);
 });
 
@@ -596,25 +597,28 @@ test("repository-local ADR removes external research and supplies the exact resu
 test("ADR parses only at terminal settlement, not intermediate assistant or tool turns", async () => {
 	const h = makePi(); await loadExtension(h.pi, "adr-terminal-settlement-only");
 	await h.commands.adr.handler("Determine the canonical selection owner.", h.ctx());
-	await h.handlers.agent_settled({ messages: [{ role: "assistant", content: "Looking at the project requirements, I need to investigate..." }] });
+	await h.handlers.agent_end({ messages: [{ role: "assistant", content: "Looking at the project requirements, I need to investigate..." }] });
 	assert.equal(h.notices.some((notice) => /ADR result was not valid JSON/.test(notice)), false);
 	await h.handlers.tool_call({ toolName: "read", input: { path: "src/lib/actions/a.ts" } }, h.ctx());
-	await h.handlers.agent_settled({ messages: [{ role: "assistant", content: "Now I have enough evidence." }] });
+	await h.handlers.agent_end({ messages: [{ role: "assistant", content: "Now I have enough evidence." }] });
 	assert.equal(h.notices.some((notice) => /ADR result was not valid JSON/.test(notice)), false);
 	const proposal = adrProposal("EXISTING_ADR_GOVERNS");
 	await h.handlers.agent_end({ messages: [{ role: "assistant", content: JSON.stringify(proposal) }] }, h.ctx());
-	assert.equal(h.notices.filter((notice) => /Approve with \/adr approve/.test(notice)).length, 1);
+	assert.equal(h.notices.some((notice) => /ADR proposal could not be formed|ADR result was not valid JSON/.test(notice)), false);
 	const pendingCount = h.entries.filter((entry) => entry.data?.activeWorkflow?.approvalState === "pending").length;
 	await h.handlers.agent_settled({ messages: [{ role: "assistant", content: JSON.stringify(proposal) }] }, h.ctx());
-	assert.equal(h.entries.filter((entry) => entry.data?.activeWorkflow?.approvalState === "pending").length, pendingCount);
+	assert.equal(h.notices.filter((notice) => /Approve with \/adr approve/.test(notice)).length, 1);
+	assert.equal(h.entries.filter((entry) => entry.data?.activeWorkflow?.approvalState === "pending").length, pendingCount + 1);
 });
 
 test("terminal malformed ADR result fails, while intermediate malformed prose does not", async () => {
 	const h = makePi(); await loadExtension(h.pi, "adr-terminal-malformed-result");
 	await h.commands.adr.handler("Investigate an architectural decision.", h.ctx());
-	await h.handlers.agent_settled({ messages: [{ role: "assistant", content: "Looking at the project requirements, I need to investigate..." }] });
+	await h.handlers.agent_end({ messages: [{ role: "assistant", content: "Looking at the project requirements, I need to investigate..." }] });
 	assert.equal(h.notices.some((notice) => /ADR result was not valid JSON/.test(notice)), false);
 	await h.handlers.agent_end({ messages: [{ role: "assistant", content: "I could not determine the architecture." }] }, h.ctx());
+	assert.equal(h.notices.some((notice) => /ADR result was not valid JSON/.test(notice)), false);
+	await h.handlers.agent_settled({}, h.ctx());
 	assert.match(h.notices.at(-1), /ADR result was not valid JSON/);
 });
 
@@ -671,6 +675,16 @@ test("completed Work Item association survives restoration and the latest comple
 	assert.equal(third.executions.filter((x) => x.command === "brfx" && x.args[1] === "new").length, 0);
 	assert.equal(third.entries.findLast((entry) => entry.data?.resolution === "completed-workflow")?.data.workItemId, "WRK-SECOND");
 	assert.equal(third.entries.findLast((entry) => entry.data?.resolution === "completed-workflow")?.data.resolution, "completed-workflow");
+});
+
+test("control-plane restoration does not reuse Work Item state from another repository", () => {
+	const entries = [
+		{ type: "custom", customType: "brfx-sextant-control-plane-state", data: { repositoryRoot: "/repo-a", status: "unresolved", workflowKind: "adr", workItemId: "WRK-A", seedPath: "/repo-a/seed.md" } },
+		{ type: "custom", customType: "brfx-sextant-control-plane-state", data: { repositoryRoot: "/repo-b", status: "unresolved", workflowKind: "implement", workItemId: "WRK-B", seedPath: "/repo-b/seed.md" } },
+	];
+	const restored = restoreControlPlaneState(entries, "/repo-a");
+	assert.equal(restored.activeWorkflow.workItemId, "WRK-A");
+	assert.equal(restored.activeWorkflow.workflowKind, "adr");
 });
 
 test("amend resolution prefers a valid unresolved active workflow", async () => {
@@ -1320,6 +1334,11 @@ test("ADR settlement proposal errors fail closed without dereferencing cleared r
 	assert.match(state.activeWorkflow.adrProposalError, /not valid JSON/);
 });
 
+test("generated Markdown normalization removes trailing spaces and guarantees one terminal newline", () => {
+	assert.equal(normalizeGeneratedMarkdown("# Title  \r\n\r\nBody\t\n\n"), "# Title\n\nBody\n");
+	assert.equal(normalizeGeneratedMarkdown(""), "");
+});
+
 test("stale ADR proposal fingerprints still fail closed at approval", async () => {
 	const source = makePi(); await loadExtension(source.pi, "adr-stale-source");
 	await source.commands.adr.handler("Investigate an architectural decision", source.ctx());
@@ -1366,9 +1385,13 @@ test("/adr uses Sextant orientation without prompt assembly and authorizes only 
 		assert.equal(h.executions.filter((call) => call.command === "brfx" && call.args[0] === "adr" && call.args[1] === "new").length, 1);
 		const blocked = await h.handlers.tool_call({ toolName: "write", input: { path: "docs/adrs/ADR-0001 - existing.md" } });
 		assert.equal(blocked.block, true);
-		await h.toolOverrides.write.execute("write-adr", { path: canonicalPath, content: "# ADR-0002: Canonical proposal boundary\n\nStatus\n\nAccepted\n\nContext\n\nDecision\n\nConsequences\n" });
+		await h.toolOverrides.write.execute("write-adr", { path: canonicalPath, content: "# ADR-0002: Canonical proposal boundary  \n\nStatus\n\nAccepted\n\nContext\n\nDecision\n\nConsequences" });
 		await h.handlers.agent_settled({}, h.ctx(root));
-		assert.match(await readFile(join(root, canonicalPath), "utf8"), /^# ADR-0002/m);
+		const authored = await readFile(join(root, canonicalPath), "utf8");
+		assert.match(authored, /^# ADR-0002/m);
+		assert.equal(authored.endsWith("\n"), true);
+		assert.equal(authored.endsWith("\n\n"), false);
+		assert.equal(authored.includes("  \n"), false);
 		assert.equal(h.executions.filter((call) => call.command === "brfx" && call.args[0] === "adr" && call.args[1] === "index").length, 1);
 		assert.equal(h.executions.filter((call) => call.command === "sextant" && call.args[0] === "check").length, 1);
 		assert.equal(h.executions.filter((call) => call.command === "sextant" && call.args[0] === "audit").length, 1);

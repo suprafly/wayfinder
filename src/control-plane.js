@@ -85,6 +85,7 @@ export function workItemAssociation(state) {
 		intent: state.intent,
 		intentFingerprint: state.intentFingerprint,
 		workflowKind: state.workflowKind,
+		repositoryRoot: state.repositoryRoot,
 	};
 }
 
@@ -94,7 +95,12 @@ function compareWorkItemIds(left, right) {
 	return leftId < rightId ? -1 : leftId > rightId ? 1 : 0;
 }
 
-export function restoreControlPlaneState(entries) {
+function stateBelongsToRepository(state, repositoryRoot) {
+	if (!repositoryRoot || !state?.repositoryRoot) return true;
+	return resolve(state.repositoryRoot) === resolve(repositoryRoot);
+}
+
+export function restoreControlPlaneState(entries, repositoryRoot) {
 	let activeWorkflow;
 	let lastCompletedWorkItem;
 	for (const entry of entries ?? []) {
@@ -103,15 +109,16 @@ export function restoreControlPlaneState(entries) {
 		if (!data || typeof data !== "object") continue;
 		const hasEnvelope = Object.hasOwn(data, "activeWorkflow") || Object.hasOwn(data, "lastCompletedWorkItem");
 		if (hasEnvelope) {
-			activeWorkflow = data.activeWorkflow;
-			if (workItemAssociation(data.lastCompletedWorkItem) && (!lastCompletedWorkItem || compareWorkItemIds(data.lastCompletedWorkItem, lastCompletedWorkItem) >= 0)) {
+			if (stateBelongsToRepository(data.activeWorkflow, repositoryRoot)) activeWorkflow = data.activeWorkflow;
+			if (stateBelongsToRepository(data.lastCompletedWorkItem, repositoryRoot) && workItemAssociation(data.lastCompletedWorkItem) && (!lastCompletedWorkItem || compareWorkItemIds(data.lastCompletedWorkItem, lastCompletedWorkItem) >= 0)) {
 				lastCompletedWorkItem = data.lastCompletedWorkItem;
 			}
-			if (data.status === "completed" && workItemAssociation(data) && (!lastCompletedWorkItem || compareWorkItemIds(data, lastCompletedWorkItem) >= 0)) {
+			if (stateBelongsToRepository(data, repositoryRoot) && data.status === "completed" && workItemAssociation(data) && (!lastCompletedWorkItem || compareWorkItemIds(data, lastCompletedWorkItem) >= 0)) {
 				lastCompletedWorkItem = data;
 			}
 			continue;
 		}
+		if (!stateBelongsToRepository(data, repositoryRoot)) continue;
 		if (data.status === "completed" || data.status === "complete") {
 			activeWorkflow = undefined;
 			if (workItemAssociation(data) && (!lastCompletedWorkItem || compareWorkItemIds(data, lastCompletedWorkItem) >= 0)) lastCompletedWorkItem = data;

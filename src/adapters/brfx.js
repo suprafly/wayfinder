@@ -3,6 +3,7 @@ import { access, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promi
 import { tmpdir } from "node:os";
 import { join, relative, resolve, sep } from "node:path";
 import { findingMarkdown } from "../core/audit-findings.js";
+import { normalizeGeneratedMarkdown } from "../core/generated-text.js";
 
 export function createBrfxWorkContext(runner, callbacks = {}) {
 	return {
@@ -73,7 +74,7 @@ export function createBrfxWorkContext(runner, callbacks = {}) {
 			const tempRoot = await mkdtemp(join(tmpdir(), ".wayfinder-finding-"));
 			try {
 				const file = join(tempRoot, "finding.md");
-				await writeFile(file, finding.markdown ?? findingMarkdown(finding), "utf8");
+				await writeFile(file, normalizeGeneratedMarkdown(finding.markdown ?? findingMarkdown(finding)), "utf8");
 				const args = ["work", "finding", workItem.workItemId, finding.slug, "--file", file, ...(finding.runId ? ["--run", finding.runId] : []), "--root", workItem.repositoryRoot ?? process.cwd(), "--format", "json"];
 				const result = await runner.run("brfx", args, workItem.repositoryRoot ?? process.cwd());
 				if (result.code !== 0) throw new Error(`BRFX work finding failed (exit ${result.code}): ${result.stderr || result.stdout}`);
@@ -90,7 +91,7 @@ export function createBrfxWorkContext(runner, callbacks = {}) {
 			const tempRoot = await mkdtemp(join(tmpdir(), ".wayfinder-amendment-"));
 			try {
 				const file = join(tempRoot, "amendment.md");
-				await writeFile(file, amendment.markdown, "utf8");
+				await writeFile(file, normalizeGeneratedMarkdown(amendment.markdown), "utf8");
 				const repositoryRoot = workItem.repositoryRoot ?? process.cwd();
 				const args = ["work", "amend", workItem.workItemId, amendment.slug, "--file", file, "--root", repositoryRoot, "--format", "json"];
 				const result = await runner.run("brfx", args, repositoryRoot);

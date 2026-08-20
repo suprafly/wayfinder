@@ -19,6 +19,8 @@ import { extractAuditExecutionResult, extractFinalAssistantText } from "../src/a
 import { formatAdrProposalWithOptions, proposalFingerprint } from "../src/core/adr.js";
 import { capabilityClassesForTools } from "../src/core/ports.js";
 import { guardRepositoryRead } from "../src/core/repository-context.js";
+import { normalizeGeneratedMarkdown } from "../src/core/generated-text.js";
+import { writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 
 export default function (pi) {
@@ -47,7 +49,12 @@ export default function (pi) {
 				...original,
 				parameters: { type: "object", additionalProperties: true },
 				async execute(toolCallId, params, signal, onUpdate, ctx) {
-					if (mutationPolicy === MUTATION_POLICIES.IMPLEMENT || (mutationPolicy === MUTATION_POLICIES.ADR_AUTHORING && isAllowedAdrTarget(params))) return original.execute(toolCallId, params, signal, onUpdate, ctx);
+					if (mutationPolicy === MUTATION_POLICIES.IMPLEMENT || (mutationPolicy === MUTATION_POLICIES.ADR_AUTHORING && isAllowedAdrTarget(params))) {
+						const normalizedParams = mutationPolicy === MUTATION_POLICIES.ADR_AUTHORING && toolName === "write" && typeof params?.content === "string"
+							? { ...params, content: normalizeGeneratedMarkdown(params.content) }
+							: params;
+						return original.execute(toolCallId, normalizedParams, signal, onUpdate, ctx);
+					}
 					return blockedMutation(toolName, params);
 				},
 			});
@@ -179,7 +186,7 @@ export default function (pi) {
 	});
 
 	pi.on("session_start", async (_event, ctx) => {
-		({ activeWorkflow, lastCompletedWorkItem } = restoreControlPlaneState(ctx.sessionManager.getEntries()));
+		({ activeWorkflow, lastCompletedWorkItem } = restoreControlPlaneState(ctx.sessionManager.getEntries(), ctx.cwd));
 		blockedAuditMutationCount = activeWorkflow?.blockedMutationCount ?? 0;
 		blockedAuditMutationKinds = new Set(activeWorkflow?.blockedMutationKinds ?? []);
 		if (activeWorkflow?.timing?.status === "active" && TIMED_WORKFLOW_KINDS.has(activeWorkflow.workflowKind)) {
@@ -198,7 +205,7 @@ export default function (pi) {
 		if (!runtime || runtime.finalized) return;
 		runtime.finalized = true;
 		try {
-			const assistantText = extractFinalAssistantText(event?.messages ?? []);
+			const assistantText = extractFinalAssistantText(event?.messages?.length ? event.messages : runtime.lastAssistantMessages ?? []);
 			const completed = await referenceStack(runtime.ctx).adr.complete(runtime.state, assistantText);
 			runtime.state = { ...runtime.state, ...completed, status: "awaiting_approval", workflowState: "awaiting_approval", approvalState: "pending" };
 			runtime.timing = finishWorkflowTiming(runtime.state.timing, "completed");
@@ -221,10 +228,7 @@ export default function (pi) {
 	}
 	pi.on("agent_end", async (event) => {
 		if (!timingRuntime?.governed || timingRuntime.verificationReportSent) return;
-		if (timingRuntime.kind === "adr" && !timingRuntime.state?.adrAuthoring) {
-			await settleAdrInvestigation(timingRuntime, event);
-			return;
-		}
+		if (timingRuntime.kind === "adr" && !timingRuntime.state?.adrAuthoring && Array.isArray(event?.messages)) timingRuntime.lastAssistantMessages = event.messages;
 		const assistantText = extractFinalAssistantText(event?.messages ?? []);
 		if (timingRuntime.kind === "audit") timingRuntime.executionResult = extractAuditExecutionResult(event?.messages ?? []);
 	});
@@ -235,6 +239,10 @@ export default function (pi) {
 	pi.on("agent_settled", async (event) => {
 		const runtime = timingRuntime;
 		if (!runtime?.governed) return;
+		if (runtime.kind === "adr" && !runtime.state?.adrAuthoring) {
+			await settleAdrInvestigation(runtime, event);
+			return;
+		}
 		if (runtime.kind === "adr" && runtime.state?.adrAuthoring) {
 			await completeAdrAuthoring(event);
 			return;
@@ -353,6 +361,9 @@ export default function (pi) {
 		}
 		if (state.proposalFingerprint !== proposalFingerprint(state.proposal)) throw new ControlPlaneError("Pending ADR proposal state is stale; regenerate the proposal before approving.");
 		const stack = referenceStack(ctx);
+		if (state.brfxProject?.detected && typeof stack.workContext.validateWorkItem === "function") {
+			await stack.workContext.validateWorkItem({ ...state, repositoryRoot: ctx.cwd });
+		}
 		const result = await stack.adr.persistApproved({ ...state, repositoryRoot: ctx.cwd }, state.proposal);
 		if (!result?.adrPath || typeof result.scaffold !== "string") throw new ControlPlaneError("BRFX ADR scaffold was not returned for authoring");
 		const authoring = { ...state, status: "authoring", workflowState: "authoring", approvalState: "approved", adrPersistence: result, adrPath: result.adrPath, adrScaffold: result.scaffold, adrAuthoring: true, mutationPolicy: MUTATION_POLICIES.ADR_AUTHORING };
@@ -390,7 +401,12 @@ export default function (pi) {
 		const state = runtime.state;
 		try {
 			const stack = referenceStack(runtime.ctx);
-			const authored = await stack.adr.readAdr({ ...state, repositoryRoot: runtime.ctx.cwd }, state.adrPath);
+			let authored = await stack.adr.readAdr({ ...state, repositoryRoot: runtime.ctx.cwd }, state.adrPath);
+			const normalizedAuthored = normalizeGeneratedMarkdown(authored);
+			if (normalizedAuthored !== authored) {
+				await writeFile(resolve(runtime.ctx.cwd, state.adrPath), normalizedAuthored, "utf8");
+				authored = normalizedAuthored;
+			}
 			if (!authored.trim() || authored === state.adrScaffold || !/(^|\n)#{1,6}[ \t]+\S/.test(authored)) throw new ControlPlaneError("canonical ADR file was not populated with Markdown");
 			const indexed = await stack.adr.indexAdrs({ ...state, repositoryRoot: runtime.ctx.cwd });
 			if (typeof stack.workContext.validateWorkItem === "function") await stack.workContext.validateWorkItem({ ...state, repositoryRoot: runtime.ctx.cwd });
