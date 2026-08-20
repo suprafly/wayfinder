@@ -16,7 +16,6 @@ import { classifyRepositoryPath, createRepositoryContext, guardRepositoryRead } 
 import { ADR_PROPOSAL_MARKER, ADR_PROPOSAL_STATUSES, createAdrProposalWorkflow, deriveAdrEvidenceWarnings, formatAdrProposal, normalizeAdrProposal, parseAdrProposal, proposalFingerprint } from "../src/core/adr.js";
 import { ensureFinalNewline, normalizeGeneratedMarkdown } from "../src/core/generated-text.js";
 import { AMENDMENT_SLUG_MAX_LENGTH, slugifyAmendmentIntent } from "../src/core/amendment.js";
-import { createCodexAgentExecutionPort, codexThreadOptions, AgentExecutionError } from "../src/adapters/codex.js";
 
 const result = (stdout, code = 0, stderr = "") => ({ stdout, stderr, code });
 const brfxOutput = (id = "WRK-01TEST--bounded") => JSON.stringify({ applied_changes: [{ path: `docs/work/${id}/seed.md`, operation: "create_file" }] });
@@ -29,66 +28,6 @@ const adrProposal = (classification, overrides = {}) => ({
 	consequences: "The lifecycle is explicit and reviewable.",
 	alternatives: [], existing_authority: [], supersedes: [], retains: [], evidence: [], open_questions: [],
 	...overrides,
-});
-
-function codexTask(overrides = {}) {
-	return { workflowKind: "audit", repositoryRoot: "/repo", governingPrompt: "inspect", mutationPolicy: "audit-read-only", ...overrides };
-}
-
-function fakeCodex(events, capture = {}) {
-	return { startThread: (options) => { capture.options = options; return { id: "thread-test", runStreamed: async (prompt, turnOptions) => { capture.prompt = prompt; capture.turnOptions = turnOptions; return { events: (async function* () { for (const event of events) yield event; })() }; } }; } };
-}
-
-test("Codex adapter maps streamed lifecycle to one terminal settlement", async () => {
-	const capture = {};
-	const adapter = createCodexAgentExecutionPort({ client: fakeCodex([
-		{ type: "item.completed", item: { type: "command_execution", command: "rg" } },
-		{ type: "item.completed", item: { type: "agent_message", text: "DURABLE_FINDINGS_JSON\n[]" } },
-		{ type: "item.completed", item: { type: "command_execution", command: "git diff" } },
-		{ type: "turn.completed", usage: { input_tokens: 1 } },
-	], capture) });
-	const result = await adapter.start(codexTask());
-	assert.equal(result.execution_status, "completed");
-	assert.equal(result.adapter, "codex");
-	assert.equal(result.assistant_text, "DURABLE_FINDINGS_JSON\n[]");
-	assert.equal(capture.options.workingDirectory, "/repo");
-	assert.equal(capture.options.sandboxMode, "read-only");
-	assert.equal(capture.options.approvalPolicy, "never");
-	assert.equal(capture.options.networkAccessEnabled, false);
-});
-
-test("Codex adapter maps provider-neutral schema and implement policy", async () => {
-	const capture = {};
-	const schema = { type: "object", properties: { answer: { type: "string" } }, required: ["answer"] };
-	const adapter = createCodexAgentExecutionPort({ client: fakeCodex([
-		{ type: "item.completed", item: { type: "agent_message", text: '{"answer":"ok"}' } },
-		{ type: "turn.completed", usage: {} },
-	], capture), codexOptions: { model: "configured-model" } });
-	const result = await adapter.start(codexTask({ workflowKind: "implement", mutationPolicy: "implement-open-after-transition", outputSchema: schema }));
-	assert.deepEqual(result.structured_result, { answer: "ok" });
-	assert.equal(capture.options.sandboxMode, "workspace-write");
-	assert.equal(capture.options.approvalPolicy, "on-request");
-	assert.equal(capture.options.model, "configured-model");
-	assert.deepEqual(capture.turnOptions.outputSchema, schema);
-});
-
-test("Codex adapter fails when a turn never reaches terminal settlement", async () => {
-	const adapter = createCodexAgentExecutionPort({ client: fakeCodex([{ type: "item.completed", item: { type: "agent_message", text: "not terminal" } }]) });
-	await assert.rejects(() => adapter.start(codexTask()), (error) => error instanceof AgentExecutionError && error.code === "CODEX_TURN_INCOMPLETE");
-});
-
-test("Codex ADR authoring remains exact-file constrained", async () => {
-	let calls = 0;
-	const runner = async () => ({ code: 0, stdout: (calls++ < 3 ? ["docs/adr.md"] : ["docs/adr.md", "src/unexpected.js"]).join("\n") });
-	const capture = {};
-	const adapter = createCodexAgentExecutionPort({ client: fakeCodex([{ type: "turn.completed", usage: {} }], capture), repositoryRunner: runner });
-	await adapter.start(codexTask({ workflowKind: "adr", mutationPolicy: "adr-authoring", authorizedMutationPath: "docs/adr.md" }));
-	assert.equal(capture.options.sandboxMode, "workspace-write");
-	await assert.rejects(() => adapter.start(codexTask({ workflowKind: "adr", mutationPolicy: "adr-authoring", authorizedMutationPath: "docs/adr.md" })), (error) => error.code === "MUTATION_SCOPE_VIOLATION");
-});
-
-test("Codex policy mapping fails closed for unknown policies", () => {
-	assert.throws(() => codexThreadOptions(codexTask({ mutationPolicy: "unknown" })), /Unsupported mutation policy/);
 });
 
 function makePi(options = {}) {

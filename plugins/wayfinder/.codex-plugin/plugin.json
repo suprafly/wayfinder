@@ -1,0 +1,19 @@
+{
+  "name": "wayfinder",
+  "version": "0.1.0",
+  "description": "Governed Wayfinder workflows for BRFX and Sextant inside Codex.",
+  "author": {
+    "name": "Local developer"
+  },
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "Wayfinder",
+    "shortDescription": "Governed BRFX and Sextant workflows.",
+    "longDescription": "Use Codex as the agent host while Wayfinder owns Work Items, architectural context, verification, findings, ADR approval, and amendments.",
+    "developerName": "Local developer",
+    "category": "Productivity",
+    "capabilities": ["Local MCP", "Skills"],
+    "defaultPrompt": ["Use Wayfinder to audit this repository.", "Use Wayfinder to implement this change.", "Use Wayfinder to investigate an ADR."]
+  },
+  "mcpServers": "./.mcp.json"
+}

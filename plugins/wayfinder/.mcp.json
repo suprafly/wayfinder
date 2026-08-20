@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "wayfinder": {
+      "type": "stdio",
+      "command": "node",
+      "args": ["${CODEX_PLUGIN_ROOT}/server/wayfinder-mcp.mjs"]
+    }
+  }
+}

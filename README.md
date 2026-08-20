@@ -8,13 +8,40 @@ The current reference stack is:
 
 - Work context: BRFX
 - Architecture context: Sextant
-- Agent execution harnesses: Pi and Codex
+- Agent execution: Pi with Qwen
 
-Pi and Codex are separate execution adapters behind `AgentExecutionPort`; Codex does not run through Pi. Underlying model/provider configuration remains harness-specific and is not part of Work Item or workflow semantics.
+Codex is available through the separate native Wayfinder Codex plugin described below; it is not hosted by Wayfinder or routed through Pi.
 
-The composition root accepts `executionHarness: "pi"` (the default) or `executionHarness: "codex"`. The Codex adapter uses the official `@openai/codex-sdk` package, which requires Node.js 18+ and launches the matching `codex` CLI runtime. Install the package dependency and ensure the Codex CLI/authentication mechanism is available before dogfooding; Wayfinder does not store Codex credentials. Deterministic tests inject a fake Codex client and never launch the CLI.
+## Native Codex plugin
 
-Codex runs use the resolved repository root as `workingDirectory`, stream structured lifecycle events, and settle only on `turn.completed`. Audit and ADR investigation use read-only sandboxing, no approval, no network, and disabled web search. Implement uses workspace-write with no network and on-request approval. Approved ADR authoring uses workspace-write plus Wayfinder post-run diff enforcement against the BRFX-created ADR path; an unauthorized changed path fails the execution.
+Build and install the local plugin into the personal Codex marketplace:
+
+```sh
+just codex-plugin-install
+```
+
+Start a normal Codex session in a BRFX repository, then explicitly invoke a skill:
+
+```text
+$wayfinder-audit inspect the current architecture
+$wayfinder-implement add the focused regression test
+$wayfinder-adr investigate whether this boundary needs an ADR
+$wayfinder-amend clarify the active Work Item
+```
+
+Codex remains the agent host. The plugin supplies skills and a local stdio MCP server; Wayfinder supplies governed preparation, settlement, BRFX/Sextant operations, exact ADR scope checks, findings, amendments, and verification. Start a new Codex thread after reinstalling an updated plugin. Use `just codex-plugin-validate` and `just codex-plugin-uninstall` for local iteration.
+
+The first manual dogfood path is:
+
+```sh
+cd ~/projects/wayfinder
+just codex-plugin-install
+
+cd ~/projects/tiger_radio
+codex
+```
+
+Then invoke `$wayfinder-audit` with the Tiger Radio audit intent. The skill prepares the governed task; Codex performs the investigation; `wayfinder_audit_settle` returns the final report to Wayfinder for findings and verification.
 
 ## Install
 
