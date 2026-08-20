@@ -1,3 +1,4 @@
+import { appendFileSync, mkdirSync } from "node:fs";
 import { execFile } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { promisify } from "node:util";
@@ -16,6 +17,14 @@ import { normalizeGeneratedMarkdown } from "../core/generated-text.js";
 
 const execFileAsync = promisify(execFile);
 const PROTOCOL_VERSION = "2025-06-18";
+
+function diagnostic(message) {
+	try {
+		const directory = process.env.WAYFINDER_MCP_DEBUG_DIR ?? "/tmp/wayfinder-mcp-debug";
+		mkdirSync(directory, { recursive: true });
+		appendFileSync(join(directory, "server.log"), `${new Date().toISOString()} ${message}\n`);
+	} catch { /* Diagnostics must never prevent MCP startup. */ }
+}
 
 const TOOL_DEFINITIONS = [
 	["wayfinder_audit_prepare", "Create the governed Wayfinder audit package for Codex investigation.", { intent: { type: "string" }, repository_root: { type: "string" } }, ["intent"]],
@@ -222,23 +231,45 @@ export function createWayfinderMcpService({ runner = defaultRunner, stackFactory
 }
 
 export async function runWayfinderMcpServer(service = createWayfinderMcpService()) {
+	diagnostic(`process started pid=${process.pid}`);
+	diagnostic("stdin attached");
 	let buffer = "";
-	for await (const chunk of process.stdin) {
-		buffer += chunk;
-		const lines = buffer.split(/\r?\n/);
-		buffer = lines.pop() ?? "";
-		for (const line of lines.filter(Boolean)) {
-			let message;
-			try { message = JSON.parse(line); } catch { continue; }
-			if (!message.id) continue;
-			let response;
-			try {
-				if (message.method === "initialize") response = { protocolVersion: PROTOCOL_VERSION, capabilities: { tools: {} }, serverInfo: { name: "wayfinder", version: "0.1.0" } };
-				else if (message.method === "tools/list") response = { tools: service.tools };
-				else if (message.method === "tools/call") response = await service.call(message.params?.name, message.params?.arguments ?? {});
-				else response = {};
-				process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id: message.id, result: response })}\n`);
-			} catch (error) { process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id: message.id, result: failure(error) })}\n`); }
+	try {
+		for await (const chunk of process.stdin) {
+			buffer += chunk;
+			const lines = buffer.split(/\r?\n/);
+			buffer = lines.pop() ?? "";
+			for (const line of lines.filter(Boolean)) {
+				let message;
+				try { message = JSON.parse(line); } catch { continue; }
+				if (message.method === "initialized") {
+					diagnostic("initialized notification received");
+					continue;
+				}
+				if (!message.id) continue;
+				let response;
+				try {
+					if (message.method === "initialize") {
+						diagnostic(`initialize request received protocolVersion=${message.params?.protocolVersion ?? "unknown"}`);
+						response = { protocolVersion: PROTOCOL_VERSION, capabilities: { tools: {} }, serverInfo: { name: "wayfinder", version: "0.1.0" } };
+					} else if (message.method === "tools/list") {
+						diagnostic("tools/list received");
+						response = { tools: service.tools };
+					} else if (message.method === "tools/call") response = await service.call(message.params?.name, message.params?.arguments ?? {});
+					else response = {};
+					process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id: message.id, result: response })}\n`);
+					if (message.method === "initialize") diagnostic("initialize response written");
+					if (message.method === "tools/list") diagnostic("tools/list response written");
+				} catch (error) {
+					diagnostic(`fatal server error ${error instanceof Error ? error.message : String(error)}`);
+					process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id: message.id, result: failure(error) })}\n`);
+				}
+			}
 		}
+	} catch (error) {
+		diagnostic(`fatal server error ${error instanceof Error ? error.message : String(error)}`);
+		throw error;
+	} finally {
+		diagnostic("process exit");
 	}
 }

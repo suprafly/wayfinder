@@ -2,8 +2,8 @@
   "mcpServers": {
     "wayfinder": {
       "type": "stdio",
-      "command": "node",
-      "args": ["server/wayfinder-mcp.mjs"],
+      "command": "/bin/sh",
+      "args": ["server/launch-wayfinder-mcp.sh"],
       "cwd": "."
     }
   }

@@ -40,12 +40,17 @@ test("Wayfinder MCP tool names use callable underscore namespaces", () => {
 test("bundled plugin artifact uses a relative MCP entrypoint", async () => {
 	const pluginRoot = new URL("../plugins/wayfinder/", import.meta.url);
 	const mcp = JSON.parse(await readFile(new URL(".mcp.json", pluginRoot), "utf8"));
-	assert.deepEqual(mcp.mcpServers.wayfinder.args, ["server/wayfinder-mcp.mjs"]);
+	assert.equal(mcp.mcpServers.wayfinder.command, "/bin/sh");
+	assert.deepEqual(mcp.mcpServers.wayfinder.args, ["server/launch-wayfinder-mcp.sh"]);
 	assert.equal(mcp.mcpServers.wayfinder.cwd, ".");
 	assert.equal(JSON.stringify(mcp).includes("/home/"), false);
 	assert.equal(JSON.stringify(mcp).includes("projects/wayfinder"), false);
 	assert.equal(JSON.stringify(mcp).includes("plugins/wayfinder/server"), false);
-	assert.equal((await readFile(new URL("server/wayfinder-mcp.mjs", pluginRoot), "utf8")).includes("wayfinder-server"), true);
+	const launcher = await readFile(new URL("server/launch-wayfinder-mcp.sh", pluginRoot), "utf8");
+	assert.match(launcher, /readlink -f/);
+	assert.match(launcher, /exec "\$NODE_EXECUTABLE"/);
+	assert.equal(launcher.includes("/home/x24") || launcher.includes("projects/wayfinder"), false);
+	assert.equal((await readFile(new URL("server/wayfinder-mcp.mjs", pluginRoot), "utf8")).includes("server entry reached"), true);
 });
 
 test("installed plugin artifact completes an MCP handshake from its own root", async () => {
