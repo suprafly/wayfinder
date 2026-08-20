@@ -208,7 +208,7 @@ export default function (pi) {
 			persistState(runtime.state);
 			mutationPolicy = MUTATION_POLICIES.WORK;
 			const proposal = completed.proposal;
-			runtime.ctx.ui.notify(`${formatAdrProposalWithOptions(proposal, { evidenceWarnings: completed.evidenceWarnings })}\n\nApprove with /adr approve or reject with /adr reject.`, "info");
+			runtime.ctx.ui.notify(`⚠ ADR APPROVAL REQUIRED\n\n${formatAdrProposalWithOptions(proposal, { evidenceWarnings: completed.evidenceWarnings })}\n\nApprove with /adr approve or reject with /adr reject.`, "warning");
 		} catch (error) {
 			runtime.state = { ...runtime.state, status: "failed", workflowState: "failed", adrProposalError: error.message };
 			persistState(runtime.state);
