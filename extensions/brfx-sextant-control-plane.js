@@ -432,8 +432,10 @@ export default function (pi) {
 	}
 
 	async function validateAdrWithSextant(ctx, state) {
+		const config = state.sextantConfig;
+		const configArgs = typeof config === "string" ? ["--config", config] : [];
 		for (const args of [["check", "--root", ctx.cwd], ["audit", "--root", ctx.cwd]]) {
-			const result = await runner(ctx).run("sextant", args, ctx.cwd);
+			const result = await runner(ctx).run("sextant", [...args, ...configArgs], ctx.cwd);
 			if (result.code !== 0) throw new ControlPlaneError(`Sextant ${args[0]} failed after ADR authoring (exit ${result.code})`);
 			recordEvidence({ type: `adr-sextant-${args[0]}`, workItemId: state.workItemId, command: ["sextant", ...args], result });
 		}
