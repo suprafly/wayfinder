@@ -13,3 +13,5 @@ Use this skill when the user asks to audit repository behavior or architecture a
 4. Submit the final bounded report to `wayfinder_audit_settle` using the returned `run_id`.
 
 Wayfinder owns extraction, durability filtering, deduplication, BRFX persistence, and verification. Do not call BRFX or Sextant directly for this workflow.
+
+Wayfinder MCP tools are mandatory. If `wayfinder_audit_prepare` or `wayfinder_audit_settle` is unavailable, stop and report that the Wayfinder MCP surface is unavailable. Do not fall back to direct `brfx` or `sextant` commands, Wayfinder source or Node modules, manual BRFX records, or reimplementing the workflow.

@@ -13,3 +13,5 @@ Use this skill for repository changes that should be tracked and verified by Way
 4. Call `wayfinder_implement_settle` with the returned `run_id` after the implementation is complete.
 
 Wayfinder owns Work Item provenance, verification, and control-plane evidence. Do not bypass the MCP workflow with direct BRFX/Sextant commands.
+
+Wayfinder MCP tools are mandatory. If the required `wayfinder_*` tool is unavailable, stop and report that the Wayfinder MCP surface is unavailable. Do not fall back to direct `brfx` or `sextant` commands, Wayfinder source or Node modules, manual BRFX records, or reimplementing the workflow.

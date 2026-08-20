@@ -14,10 +14,6 @@ const marketplacePath = join(homedir(), ".agents", "plugins", "marketplace.json"
 await import("./build-codex-plugin.mjs");
 await mkdir(join(homedir(), "plugins"), { recursive: true });
 await cp(source, destination, { recursive: true, force: true });
-const installedMcpPath = join(destination, ".mcp.json");
-const installedMcp = JSON.parse(await readFile(installedMcpPath, "utf8"));
-installedMcp.mcpServers.wayfinder.args = [join(destination, "server", "wayfinder-mcp.mjs")];
-await writeFile(installedMcpPath, JSON.stringify(installedMcp, null, 2) + "\n");
 await mkdir(join(homedir(), ".agents", "plugins"), { recursive: true });
 let marketplace;
 try { marketplace = JSON.parse(await readFile(marketplacePath, "utf8")); } catch { marketplace = { name: "personal", interface: { displayName: "Personal" }, plugins: [] }; }

@@ -13,3 +13,5 @@ description: Investigate and author ADRs through Wayfinder's human-approved BRFX
 6. Call `wayfinder_adr_authoring_settle` to enforce exact-file scope, index, and validate the ADR.
 
 Classification is advisory. BRFX owns ADR identity, path, scaffold, and indexing. Do not call BRFX or Sextant directly.
+
+Wayfinder MCP tools are mandatory. If the required `wayfinder_*` tool is unavailable, stop and report that the Wayfinder MCP surface is unavailable. Do not fall back to direct `brfx` or `sextant` commands, Wayfinder source or Node modules, manual BRFX records, or reimplementing the workflow.
