@@ -17,6 +17,10 @@ export function createGovernedTask(input) {
 		architecturalOrientation: input.architecturalOrientation ? { ...input.architecturalOrientation } : undefined,
 		mutationPolicy: input.mutationPolicy,
 		verificationPolicy: input.verificationPolicy ? { ...input.verificationPolicy } : undefined,
+		outputSchema: input.outputSchema ? { ...input.outputSchema } : undefined,
+		authorizedMutationPath: input.authorizedMutationPath,
+		threadId: input.threadId,
+		signal: input.signal,
 		evidenceRefs: Array.isArray(input.evidenceRefs) ? [...input.evidenceRefs] : [],
 		priorAttempt: input.priorAttempt ? { ...input.priorAttempt } : undefined,
 	};

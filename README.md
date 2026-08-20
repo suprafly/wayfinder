@@ -8,9 +8,13 @@ The current reference stack is:
 
 - Work context: BRFX
 - Architecture context: Sextant
-- Agent execution: Pi with Qwen
+- Agent execution harnesses: Pi and Codex
 
-Codex and Claude Code are future execution adapters, not separate workflows.
+Pi and Codex are separate execution adapters behind `AgentExecutionPort`; Codex does not run through Pi. Underlying model/provider configuration remains harness-specific and is not part of Work Item or workflow semantics.
+
+The composition root accepts `executionHarness: "pi"` (the default) or `executionHarness: "codex"`. The Codex adapter uses the official `@openai/codex-sdk` package, which requires Node.js 18+ and launches the matching `codex` CLI runtime. Install the package dependency and ensure the Codex CLI/authentication mechanism is available before dogfooding; Wayfinder does not store Codex credentials. Deterministic tests inject a fake Codex client and never launch the CLI.
+
+Codex runs use the resolved repository root as `workingDirectory`, stream structured lifecycle events, and settle only on `turn.completed`. Audit and ADR investigation use read-only sandboxing, no approval, no network, and disabled web search. Implement uses workspace-write with no network and on-request approval. Approved ADR authoring uses workspace-write plus Wayfinder post-run diff enforcement against the BRFX-created ADR path; an unauthorized changed path fails the execution.
 
 ## Install
 
