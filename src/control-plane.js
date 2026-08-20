@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { createGovernedTask } from "./core/governed-task.js";
 import { renderRepositoryContext } from "./core/repository-context.js";
+import { ensureFinalNewline } from "./core/generated-text.js";
 
 export class ControlPlaneError extends Error {}
 
@@ -694,7 +695,7 @@ export async function establishWork(intent, cwd, runner, active, onState, onEvid
 	const tempRoot = await mkdtemp(join(tmpdir(), "pi-brfx-seed-"));
 	try {
 		const seed = join(tempRoot, "seed.md");
-		await writeFile(seed, intent, "utf8");
+		await writeFile(seed, ensureFinalNewline(intent), "utf8");
 		const slug = `implement-${fingerprint(intent).slice(0, 16)}`;
 		const args = ["work", "new", slug, "--seed", seed, "--root", cwd, "--format", "json"];
 		const result = await runner.run("brfx", args, cwd);

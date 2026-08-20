@@ -14,7 +14,7 @@ import { createBrfxWorkContext } from "../src/adapters/brfx.js";
 import { capabilityClassesForTools } from "../src/core/ports.js";
 import { classifyRepositoryPath, createRepositoryContext, guardRepositoryRead } from "../src/core/repository-context.js";
 import { ADR_PROPOSAL_MARKER, ADR_PROPOSAL_STATUSES, createAdrProposalWorkflow, deriveAdrEvidenceWarnings, formatAdrProposal, normalizeAdrProposal, parseAdrProposal, proposalFingerprint } from "../src/core/adr.js";
-import { normalizeGeneratedMarkdown } from "../src/core/generated-text.js";
+import { ensureFinalNewline, normalizeGeneratedMarkdown } from "../src/core/generated-text.js";
 
 const result = (stdout, code = 0, stderr = "") => ({ stdout, stderr, code });
 const brfxOutput = (id = "WRK-01TEST--bounded") => JSON.stringify({ applied_changes: [{ path: `docs/work/${id}/seed.md`, operation: "create_file" }] });
@@ -69,7 +69,7 @@ test("/work creates a Work Item, preserves exact intent, and stays read-only", a
 	const intent = "  exact intent\nwithout inference  ";
 	await h.commands.work.handler(intent, h.ctx());
 	assert.equal(h.executions.filter((x) => x.command === "brfx").length, 1);
-	assert.equal(h.seedContents[0], intent);
+	assert.equal(h.seedContents[0], `${intent}\n`);
 	assert.equal(h.executions.filter((x) => x.command === "sextant").length, 0);
 	assert.equal((await h.handlers.tool_call({ toolName: "write", input: {} })).block, true);
 	assert.equal(h.entries.find((x) => x.customType === "brfx-sextant-control-plane-state").data.workItemId, "WRK-01TEST");
@@ -1337,6 +1337,8 @@ test("ADR settlement proposal errors fail closed without dereferencing cleared r
 test("generated Markdown normalization removes trailing spaces and guarantees one terminal newline", () => {
 	assert.equal(normalizeGeneratedMarkdown("# Title  \r\n\r\nBody\t\n\n"), "# Title\n\nBody\n");
 	assert.equal(normalizeGeneratedMarkdown(""), "");
+	assert.equal(ensureFinalNewline("intent"), "intent\n");
+	assert.equal(ensureFinalNewline("intent\n\n"), "intent\n");
 });
 
 test("stale ADR proposal fingerprints still fail closed at approval", async () => {
