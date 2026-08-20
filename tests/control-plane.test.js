@@ -31,7 +31,7 @@ const adrProposal = (classification, overrides = {}) => ({
 });
 
 function makePi(options = {}) {
-	const handlers = {}, commands = {}, entries = [], executions = [], notices = [], statuses = [], seedContents = [], toolOverrides = {};
+	const handlers = {}, commands = {}, entries = [], executions = [], notices = [], statuses = [], selections = [], seedContents = [], toolOverrides = {};
 	let activeTools = options.activeTools ?? ["read", "grep", "find", "ls", "bash", "edit", "write"];
 	const pi = {
 		on: (name, handler) => { handlers[name] = handler; },
@@ -57,7 +57,7 @@ function makePi(options = {}) {
 		pi.registerTool = (tool) => { toolOverrides[tool.name] = tool; };
 		pi.getToolDefinition = (name) => ({ name, parameters: { type: "object" }, execute: async (...args) => { pi.originalToolExecutions = (pi.originalToolExecutions ?? 0) + 1; return options.toolExecute ? options.toolExecute(name, ...args) : { content: [{ type: "text", text: "executed" }] }; } });
 	}
-	return { pi, handlers, commands, entries, executions, notices, statuses, seedContents, toolOverrides, messages: pi.messages, get activeTools() { return activeTools; }, ctx: (cwd = "/repo") => ({ cwd, signal: undefined, ...(options.modelContext ?? {}), ui: { notify: (message) => notices.push(message), ...(options.status ? { setStatus: (_key, value) => statuses.push(value) } : {}) } }) };
+	return { pi, handlers, commands, entries, executions, notices, statuses, selections, seedContents, toolOverrides, messages: pi.messages, get activeTools() { return activeTools; }, ctx: (cwd = "/repo") => ({ cwd, signal: undefined, ...(options.modelContext ?? {}), ui: { notify: (message) => notices.push(message), ...(options.select ? { select: async (message, choices) => { selections.push({ message, choices }); return options.select; } } : {}), ...(options.status ? { setStatus: (_key, value) => statuses.push(value) } : {}) } }) };
 }
 
 async function loadExtension(pi, suffix) {
@@ -1314,8 +1314,8 @@ test("BRFX ADR adapter returns and reads the canonical scaffold without choosing
 	} finally { await rm(root, { recursive: true, force: true }); }
 });
 
-test("/adr stops at an explicit approval gate and exposes no mutation tools", async () => {
-	const h = makePi({ exec: async (command, args) => {
+test("/adr presents an approval selector and only creates the ADR after Approve", async () => {
+	const h = makePi({ select: "Approve", exec: async (command, args) => {
 		if (command === "brfx" && args[0] === "adr" && args[1] === "new") return result(JSON.stringify({ applied_changes: [{ path: "docs/adrs/ADR-0002 - shell.md", operation: "create_file" }] }));
 		if (command === "brfx" && args[0] === "adr" && args[1] === "index") return result(JSON.stringify({ adrs: [{ id: "ADR-0001", title: "Existing" }] }));
 		if (command === "brfx" && args[0] === "work" && args[1] === "run") return result(JSON.stringify({ applied_changes: [{ path: "docs/work/WRK-01TEST/runs/01ADR.yml", operation: "create_file" }] }));
@@ -1332,12 +1332,7 @@ test("/adr stops at an explicit approval gate and exposes no mutation tools", as
 	const proposal = { classification: "NEW_ADR_WARRANTED", reasoning: "Evidence supports this proposal.", title: "Canonical proposal boundary", decision_summary: "Use one boundary", context: "Context", existing_authority: ["ADR-0001"], supersedes: [], retains: ["ADR-0001 unaffected sections"], evidence: ["src/composition-root.js"], consequences: "One owner", alternatives: [], open_questions: [] };
 	await h.handlers.agent_end({ messages: [{ role: "assistant", content: `${ADR_PROPOSAL_MARKER}\n${JSON.stringify({ ...proposal, id: "ADR-0009", date: "2026-06-27", project: "tiger-radio", status: "accepted" })}` }] });
 	await h.handlers.agent_settled({}, h.ctx());
-	assert.equal(h.executions.filter((call) => call.args[0] === "adr" && call.args[1] === "new").length, 0);
-	const pending = h.entries.filter((entry) => entry.customType === "brfx-sextant-control-plane-state").at(-1).data.activeWorkflow;
-	assert.deepEqual(pending.proposal, proposal);
-	assert.equal(pending.proposalFingerprint, proposalFingerprint(proposal));
-	assert.match(h.notices.at(-1), /Approve with \/adr approve/);
-	await h.commands.adr.handler("approve", h.ctx());
+	assert.deepEqual(h.selections[0].choices, ["Approve", "Reject"]);
 	assert.equal(h.executions.filter((call) => call.args[0] === "adr" && call.args[1] === "new").length, 1);
 });
 

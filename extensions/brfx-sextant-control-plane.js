@@ -216,7 +216,17 @@ export default function (pi) {
 			persistState(runtime.state);
 			mutationPolicy = MUTATION_POLICIES.WORK;
 			const proposal = completed.proposal;
-			runtime.ctx.ui.notify(`⚠ ADR APPROVAL REQUIRED\n\n${formatAdrProposalWithOptions(proposal, { evidenceWarnings: completed.evidenceWarnings })}\n\nApprove with /adr approve or reject with /adr reject.`, "warning");
+			const approvalMessage = `⚠ ADR APPROVAL REQUIRED\n\n${formatAdrProposalWithOptions(proposal, { evidenceWarnings: completed.evidenceWarnings })}`;
+			if (typeof runtime.ctx.ui?.select === "function") {
+				const choice = await runtime.ctx.ui.select(approvalMessage, ["Approve", "Reject"]);
+				if (choice === "Approve" || choice === "Reject") {
+					await handleAdrApproval(choice.toLowerCase(), runtime.ctx);
+				} else {
+					runtime.ctx.ui.notify("ADR approval is still pending; choose Approve or Reject when ready.", "warning");
+				}
+			} else {
+				runtime.ctx.ui.notify(`${approvalMessage}\n\nApprove with /adr approve or reject with /adr reject.`, "warning");
+			}
 		} catch (error) {
 			runtime.state = { ...runtime.state, status: "failed", workflowState: "failed", adrProposalError: error.message };
 			persistState(runtime.state);
